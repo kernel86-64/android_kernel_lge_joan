@@ -5130,6 +5130,11 @@
 			power-domains = <&mmcc BIMC_SMMU_GDSC>;
 		};
 
+		restart@10ac000 {
+			compatible = "qcom,pshold";
+			reg = <0x010ac000 0x4>;
+		};
+
 		/*
 		 * SLIMbus. Prerequisite for the WCD934x audio codec (and its
 		 * microphone TX path), neither of which mainline joan can reach
