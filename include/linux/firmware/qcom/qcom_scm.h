@@ -97,6 +97,10 @@ int qcom_scm_pas_prepare_and_auth_reset(struct qcom_scm_pas_context *ctx);
 int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val);
 int qcom_scm_io_writel(phys_addr_t addr, unsigned int val);
 
+bool qcom_scm_deassert_ps_hold_available(void);
+void qcom_scm_deassert_ps_hold(void);
+void qcom_scm_halt_spmi_pmic_arbiter(void);
+
 bool qcom_scm_restore_sec_cfg_available(void);
 int qcom_scm_restore_sec_cfg(u32 device_id, u32 spare);
 int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank);
