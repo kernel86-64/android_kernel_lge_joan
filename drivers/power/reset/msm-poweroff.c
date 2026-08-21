@@ -30,11 +30,40 @@ static bool scm_owns_ps_hold;
 
 static int do_msm_poweroff(struct sys_off_data *data)
 {
-	if (scm_owns_ps_hold)
-		qcom_scm_deassert_ps_hold();
+	if (scm_owns_ps_hold) {
+		int ret;
+
+		/*
+		 * Stop SPMI traffic before PS_HOLD goes. Lowering it in the
+		 * middle of a transaction locks the PMIC up, and the vendor
+		 * halts the arbiter immediately before every deassert for
+		 * exactly that reason. Measured on msm8998: without this the
+		 * deassert wedges the CPU instead of resetting, and the
+		 * hardware watchdog rescues it ~30 s later.
+		 */
+		qcom_scm_halt_spmi_pmic_arbiter();
+
+		ret = qcom_scm_deassert_ps_hold();
+
+		/*
+		 * Only reached when the firmware declined: a honoured deassert
+		 * does not return. Say so, because the fallback below then
+		 * decides whether the platform goes down at all.
+		 */
+		pr_emerg("msm-restart: scm deassert returned %d\n", ret);
+	}
 
 	writel(0, msm_ps_hold);
-	mdelay(10000);
+
+	/*
+	 * Both routes above are asynchronous, so give the platform a moment to
+	 * go down -- but only a moment. The historical ten seconds predate
+	 * sys_off handler chaining: returning NOTIFY_DONE lets the next handler
+	 * (PSCI, at a lower priority) try instead, and a device that is going
+	 * to reset has done so long before a second is up. Waiting the full ten
+	 * only guarantees the hardware watchdog gets there first.
+	 */
+	mdelay(1000);
 
 	return NOTIFY_DONE;
 }
@@ -49,8 +78,21 @@ static int msm_restart_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "PS_HOLD deassert: %s\n",
 		 scm_owns_ps_hold ? "secure world" : "register write only");
 
+	/*
+	 * PSCI registers its restart handler at 129. Outranking it is only
+	 * correct where PS_HOLD actually takes the platform down: where the
+	 * bare register write is ignored and the firmware does not implement
+	 * the deassert either, winning the arbitration means the SoC never
+	 * resets and the hardware watchdog rescues it seconds later. Measured
+	 * on msm8998 before the SCM call existed: a 49 s reboot ending in
+	 * bootreason=watchdog.
+	 *
+	 * So take priority only on the firmwares that answer for PS_HOLD, and
+	 * leave everyone else exactly where they were.
+	 */
 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
-				      128, do_msm_poweroff, NULL);
+				      scm_owns_ps_hold ? SYS_OFF_PRIO_HIGH : 128,
+				      do_msm_poweroff, NULL);
 
 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF,
 				      SYS_OFF_PRIO_DEFAULT, do_msm_poweroff,

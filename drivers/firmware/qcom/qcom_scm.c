@@ -512,7 +512,15 @@ static int qcom_scm_disable_sdi(void)
 	ret = qcom_scm_clk_enable();
 	if (ret)
 		return ret;
-	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	/*
+	 * Atomic, not yielding. The vendor issues this one with
+	 * scm_call2_atomic() and mainline's yielding call is refused by at
+	 * least one firmware: on msm8998 it returns status 2 and SDI stays
+	 * enabled, which leaves the board hanging in debug mode on a reboot or
+	 * a watchdog bite rather than resetting.
+	 */
+	ret = qcom_scm_call_atomic(__scm->dev, &desc, &res);
 
 	qcom_scm_clk_disable();
 
@@ -1192,8 +1200,10 @@ EXPORT_SYMBOL_GPL(qcom_scm_deassert_ps_hold_available);
  *
  * Takes the platform down. Does not return when the firmware honours it, so
  * the caller must have a fallback for the case where it does.
+ *
+ * Return: never, on success. The firmware's status if it declined.
  */
-void qcom_scm_deassert_ps_hold(void)
+int qcom_scm_deassert_ps_hold(void)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_PWR,
@@ -1203,7 +1213,7 @@ void qcom_scm_deassert_ps_hold(void)
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
 
-	qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+	return qcom_scm_call_atomic(__scm->dev, &desc, NULL);
 }
 EXPORT_SYMBOL_GPL(qcom_scm_deassert_ps_hold);
 
