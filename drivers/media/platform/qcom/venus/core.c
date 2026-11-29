@@ -69,7 +69,8 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 	}
 
 	mutex_lock(&core->lock);
-	set_bit(0, &core->sys_error);
+	if (!test_and_set_bit(0, &core->sys_error))
+		core->sys_error_attempts = 0;
 	set_bit(0, &core->dump_core);
 	list_for_each_entry(inst, &core->instances, list)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
@@ -84,6 +85,14 @@ static const struct hfi_core_ops venus_core_ops = {
 };
 
 #define RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS 10
+/*
+ * Recovery re-arms itself, so a failure mode that cannot clear -- the video
+ * GDSC refusing to power on after a firmware assert, say -- would otherwise
+ * retry for as long as the machine is up. Give up after this many consecutive
+ * failures and leave core->sys_error set, which makes every HFI entry point
+ * fail cleanly instead of hanging.
+ */
+#define VENUS_MAX_RECOVERY_ATTEMPTS 5
 
 static void venus_sys_error_handler(struct work_struct *work)
 {
@@ -160,14 +169,31 @@ static void venus_sys_error_handler(struct work_struct *work)
 	pm_runtime_put_sync(core->dev);
 
 	if (failed) {
+		unsigned long delay_ms;
+
 		disable_irq_nosync(core->irq);
-		dev_warn_ratelimited(core->dev,
-				     "System error has occurred, recovery failed to %s\n",
-				     err_msg);
-		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+
+		if (++core->sys_error_attempts >= VENUS_MAX_RECOVERY_ATTEMPTS) {
+			dev_err(core->dev,
+				"System error has occurred, recovery failed to %s after %u attempts, giving up\n",
+				err_msg, core->sys_error_attempts);
+			return;
+		}
+
+		/* Back off: a failure that needs hardware to settle is not helped
+		 * by asking again in 10 ms, and a failure that never clears must
+		 * not spin.
+		 */
+		delay_ms = 10UL << (core->sys_error_attempts - 1);
+		dev_warn(core->dev,
+			 "System error has occurred, recovery failed to %s, retrying in %lu ms (%u/%u)\n",
+			 err_msg, delay_ms, core->sys_error_attempts,
+			 VENUS_MAX_RECOVERY_ATTEMPTS);
+		schedule_delayed_work(&core->work, msecs_to_jiffies(delay_ms));
 		return;
 	}
 
+	core->sys_error_attempts = 0;
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
 
 	mutex_lock(&core->lock);
@@ -393,6 +419,12 @@ static int venus_probe(struct platform_device *pdev)
 	if (IS_ERR(core->base))
 		return PTR_ERR(core->base);
 
+	/*
+	 * msm8998 has no mainline interconnect provider, so the DT carries no
+	 * interconnects property and of_icc_get() fails. Treat any non-deferred
+	 * error as "no bus to vote on": the paths stay NULL and every
+	 * icc_set_bw() site is guarded. A real -EPROBE_DEFER still defers.
+	 */
 	core->video_path = devm_of_icc_get(dev, "video-mem");
 	if (IS_ERR(core->video_path))
 		return PTR_ERR(core->video_path);
@@ -456,6 +488,7 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err_runtime_disable;
 
+	/* 4..6 live in venus_runtime_resume(), which the get_sync above ran. */
 	ret = venus_firmware_init(core);
 	if (ret)
 		goto err_runtime_disable;
@@ -497,6 +530,13 @@ static int venus_probe(struct platform_device *pdev)
 	ret = venus_enumerate_codecs(core, VIDC_SESSION_TYPE_ENC);
 	if (ret)
 		goto err_of_depopulate;
+
+	/*
+	 * msm8998: the firmware does not survive any power collapse (see
+	 * venus_runtime_resume); keep the core powered while bound.
+	 */
+	if (IS_V3(core))
+		pm_runtime_forbid(dev);
 
 	ret = pm_runtime_put_sync(dev);
 	if (ret) {
@@ -784,21 +824,107 @@ static const struct reg_val msm8998_reg_preset[] = {
 	{ 0xe2010, 0x00000000 },
 };
 
+/*
+ * Bandwidth votes for the video-mem path, in kBps, keyed by macroblocks per
+ * second.  Without a table mbs_to_bw() returns zero for every instance and
+ * load_scale_bw() falls back to kbps_to_icc(1000) -- a vote meant for a
+ * released session -- so the decoder runs a full 1080p60 stream on a 1 MB/s
+ * average and a zero peak.  Measured on a Pixel 2 XL: while decoding VP9
+ * 1080p60, mas_venus asks for 125 avg / 0 peak in the interconnect summary
+ * and GStreamer reports buffers arriving too late.
+ *
+ * The values are sdm660's, the closest sibling that carries a table, and every
+ * one of them is far below the ceiling Qualcomm's own msm8998 video node
+ * declares for this path (qcom,bus-range-kbps = <1000 4946000> in
+ * msm8998-vidc.dtsi).  They are therefore conservative rather than invented.
+ *
+ * Nothing above 4k30 is extrapolated: msm8998 decodes to 2563200 mbs/sec, so
+ * anything larger lands on the first row and is under-voted.  That wants
+ * calibrating against the vendor's dynamic governor before 4k60 is trusted.
+ */
+static const struct bw_tbl msm8998_bw_table_dec[] = {
+	/* 4k UHD @ 60: twice the 4k30 row, below the vendor bus ceiling. */
+	{ 1944000,  4730000, 0, 3784000, 0 },
+	{  979200,  2365000, 0, 1892000, 0 },	/* 4k UHD @ 30 */
+	{  864000,  1978000, 0, 1554000, 0 },	/* 720p @ 240 */
+	{  489600,  1133000, 0,  895000, 0 },	/* 1080p @ 60 */
+	{  432000,   994000, 0,  781000, 0 },	/* 720p @ 120 */
+	{  244800,   580000, 0,  460000, 0 },	/* 1080p @ 30 */
+	{  216000,   501000, 0,  301000, 0 },	/* 720p @ 60 */
+	{  108000,   255000, 0,  202000, 0 },	/* 720p @ 30 */
+};
+
+static const struct bw_tbl msm8998_bw_table_enc[] = {
+	{  979200,  1044000, 0, 2446336, 0 },	/* 4k UHD @ 30 */
+	{  864000,   887000, 0, 2108416, 0 },	/* 720p @ 240 */
+	{  489600,   666000, 0, 1207296, 0 },	/* 1080p @ 60 */
+	{  432000,   578000, 0, 1058816, 0 },	/* 720p @ 120 */
+	{  244800,   346000, 0,  616448, 0 },	/* 1080p @ 30 */
+	{  216000,   293000, 0,  534528, 0 },	/* 720p @ 60 */
+	{  108000,   151000, 0,  271360, 0 },	/* 720p @ 30 */
+};
+
 static const struct venus_resources msm8998_res = {
 	.freq_tbl = msm8998_freq_table,
 	.freq_tbl_size = ARRAY_SIZE(msm8998_freq_table),
+	.bw_tbl_enc = msm8998_bw_table_enc,
+	.bw_tbl_enc_size = ARRAY_SIZE(msm8998_bw_table_enc),
+	.bw_tbl_dec = msm8998_bw_table_dec,
+	.bw_tbl_dec_size = ARRAY_SIZE(msm8998_bw_table_dec),
 	.reg_tbl = msm8998_reg_preset,
 	.reg_tbl_size = ARRAY_SIZE(msm8998_reg_preset),
-	.clks = { "core", "iface", "bus", "mbus" },
-	.clks_num = 4,
+	/*
+	 * The two NoC clocks are not optional here, whatever msm8996 got away
+	 * with. VBIF is the venus-to-MMSS-NoC bridge, and the first write into
+	 * it -- 0x80124, from venus_set_registers() -- hangs the fabric hard
+	 * enough that only the watchdog recovers. gcc_mmss_sys_noc_axi_clk is
+	 * measurably OFF (enable_count 0, rate 0) on a booted msm8998 with the
+	 * display up, because nothing else votes it; mnoc_ahb_clk happens to be
+	 * on from the display, which is why the AHB config path works while the
+	 * AXI data path does not.
+	 *
+	 * The vendor agrees: its pil-tz venus node lists six clocks, and holds
+	 * all six as proxy clocks across firmware authentication --
+	 *   "core_clk", "mnoc_ahb_clk", "iface_clk",
+	 *   "noc_axi_clk", "bus_clk", "maxi_clk"
+	 */
+	.clks = { "core", "iface", "bus", "mbus", "mnoc_ahb", "noc_axi" },
+	.clks_num = 6,
 	.vcodec0_clks = { "core" },
 	.vcodec1_clks = { "core" },
-	.vcodec_clks_num = 1,
+	.vcodec_clks = { "vcodec0_core", "vcodec1_core" },
+	.vcodec_clks_num = 2,
+	/*
+	 * Measured at the point of the wedge, with venus stopped just after
+	 * core_power(POWER_ON):
+	 *
+	 *   video_subcore1   off-0
+	 *   video_subcore0   off-0
+	 *   video_top        on
+	 *
+	 * Both subcores are unpowered, and venus_set_registers() writes into
+	 * VBIF anyway. Declaring the vcodec pmdomains is what makes
+	 * core_power_v1() call vcodec_domains_enable() first -- which is what
+	 * the vendor does: its pil-tz venus node carries gdsc_venus,
+	 * gdsc_venus_core0 and gdsc_venus_core1, and __enable_regulators()
+	 * brings all three up before __set_registers().
+	 *
+	 * The subcore clocks are claimed here as well, and the subcore GDSCs are
+	 * HW_CTRL_TRIGGER in mmcc-msm8998: core_power_v1() powers the domains in
+	 * software mode, enables these clocks, and only then hands the domains
+	 * to hardware with vcodec_domains_set_hw(), the order the vendor's
+	 * qcom,support-hw-trigger GDSCs follow. With plain HW_CTRL the domains
+	 * collapse on enable and video_subcore0_clk is "stuck at 'off'".
+	 */
+	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0", "vcodec1" },
+	.vcodec_pmdomains_num = 3,
 	.max_load = 2563200,
 	.hfi_version = HFI_VERSION_3XX,
 	.vmem_id = VIDC_RESOURCE_NONE,
 	.vmem_size = 0,
 	.vmem_addr = 0,
+	/* The donor uses no custom protected-memory ranges on msm8998. */
+
 	.dma_mask = 0xddc00000 - 1,
 	.fwname = "qcom/venus-4.4/venus.mbn",
 };

@@ -9,6 +9,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 
@@ -486,6 +487,7 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 		writel(1, cpu_cs_base + CPU_CS_SCIACMDARG3);
 
 	writel(BIT(VIDC_CTRL_INIT_CTRL_SHIFT), cpu_cs_base + VIDC_CTRL_INIT);
+
 	while (!ctrl_status && count < max_tries) {
 		ctrl_status = readl(cpu_cs_base + CPU_CS_SCIACMDARG0);
 		if ((ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK) == 4) {
@@ -540,6 +542,25 @@ static int venus_run(struct venus_hfi_device *hdev)
 	 * Re-program all of the registers that get reset as a result of
 	 * regulator_disable() and _enable()
 	 */
+	/*
+	 * msm8998's wrapper powers on with internal clock auto-gating
+	 * (WRAPPER_CLOCK_CONFIG = 0x007f001f) that leaves the VBIF page and
+	 * everything above wrapper+0x1000 unable to answer the config bus:
+	 * the first CPU access into them -- read or write, measured both --
+	 * stalls the MMSS NoC below the level printk can report, and only
+	 * the watchdog recovers. That was the whole msm8998 wedge.
+	 *
+	 * The vendor zeroes both gating registers in __prepare_enable_clks()
+	 * on every power-on before its first register access; msm8996 powers
+	 * on permissive, which is why mainline never needed this before.
+	 * Write them before venus_set_registers() touches VBIF. Scoped to
+	 * 3XX: the 4XX+ wrapper layout differs and those SoCs boot without.
+	 */
+	if (IS_V3(hdev->core)) {
+		writel(0, hdev->core->wrapper_base + WRAPPER_CLOCK_CONFIG);
+		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
+	}
+
 	venus_set_registers(hdev);
 
 	writel(hdev->ifaceq_table.da, cpu_cs_base + UC_REGION_ADDR);
@@ -556,6 +577,18 @@ static int venus_run(struct venus_hfi_device *hdev)
 	}
 
 	venus_hwversion(hdev);
+
+	/*
+	 * Venus 3.43 (msm8998): registers normally programmed by TZ come out
+	 * of a firmware reboot incorrectly reset, and TZBSP video state 2
+	 * (RESTORE_THRESHOLD) is the agreed handshake that reprograms them.
+	 * The vendor issues it after every __boot_firmware() -- without it the
+	 * firmware never answers another HFI message after a power-collapse
+	 * resume. Cold boots tolerate it; any TZ refusal is not fatal.
+	 */
+	if ((readl(hdev->core->wrapper_base + WRAPPER_HW_VERSION) &
+	     ~GENMASK(15, 0)) == 0x30430000)
+		qcom_pas_set_remote_state(2, 0);
 
 	return 0;
 }
