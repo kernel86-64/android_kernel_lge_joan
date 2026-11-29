@@ -14,6 +14,8 @@
 
 struct mipi_dsi_host;
 struct mipi_dsi_device;
+struct drm_display_mode;
+struct drm_dsc_config;
 struct drm_dsc_picture_parameter_set;
 
 /* request ACK from peripheral */
@@ -183,6 +185,10 @@ struct mipi_dsi_device_info {
  * be set to the real limits of the hardware, zero is only accepted for
  * legacy drivers
  * @dsc: panel/bridge DSC pps payload to be sent
+ * @get_mode_dsc_config: optional immutable DSC template for a display mode.
+ * Hosts supporting this callback use it during mode validation, without
+ * modifying @dsc, and copy the selected template to @dsc when committing a
+ * mode. Return NULL for an unsupported mode. Must not perform panel I/O.
  */
 struct mipi_dsi_device {
 	struct mipi_dsi_host *host;
@@ -197,6 +203,8 @@ struct mipi_dsi_device {
 	unsigned long hs_rate;
 	unsigned long lp_rate;
 	struct drm_dsc_config *dsc;
+	const struct drm_dsc_config *(*get_mode_dsc_config)(struct mipi_dsi_device *dsi,
+							    const struct drm_display_mode *mode);
 };
 
 /**

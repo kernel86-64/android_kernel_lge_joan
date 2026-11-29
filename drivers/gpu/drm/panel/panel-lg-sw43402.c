@@ -18,6 +18,7 @@
 #include <video/mipi_display.h>
 
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/display/drm_dsc.h>
@@ -109,7 +110,9 @@ static int sw43402_prepare(struct drm_panel *panel)
 
 	/* Downstream dsi_lp_mode on-command sequence (DV3.1) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x20, 0x43);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3d, 0x00);
+	/* Downstream uses 0 for QHD and 1 for the panel's FHD scaler. */
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x3d,
+					 ctx->dsc.pic_width == 1080 ? 0x01 : 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x03, 0x00);
 	mipi_dsi_msleep(&dsi_ctx, 1);
@@ -216,25 +219,108 @@ static int sw43402_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
-/* 1440x2880 command mode, 60 Hz; porches per downstream DV3.1 */
-static const struct drm_display_mode sw43402_mode = {
-	.clock = (1440 + 92 + 48 + 32) * (2880 + 10 + 25 + 1) * 60 / 1000,
-	.hdisplay = 1440,
-	.hsync_start = 1440 + 92,
-	.hsync_end = 1440 + 92 + 32,
-	.htotal = 1440 + 92 + 48 + 32,
-	.vdisplay = 2880,
-	.vsync_start = 2880 + 10,
-	.vsync_end = 2880 + 10 + 1,
-	.vtotal = 2880 + 10 + 25 + 1,
-	.width_mm = 68,
-	.height_mm = 136,
+struct sw43402_mode_config {
+	struct drm_display_mode mode;
+	struct drm_dsc_config dsc;
 };
+
+/* Timings and DSC geometry from LG's SW43402 DV3.1/DV4.0 DRS tables. */
+static const struct sw43402_mode_config sw43402_modes[] = {
+	{
+		.mode = {
+			.clock = (1440 + 92 + 48 + 32) *
+				 (2880 + 10 + 25 + 1) * 60 / 1000,
+			.hdisplay = 1440,
+			.hsync_start = 1440 + 92,
+			.hsync_end = 1440 + 92 + 32,
+			.htotal = 1440 + 92 + 48 + 32,
+			.vdisplay = 2880,
+			.vsync_start = 2880 + 10,
+			.vsync_end = 2880 + 10 + 1,
+			.vtotal = 2880 + 10 + 25 + 1,
+			.width_mm = 68,
+			.height_mm = 136,
+		},
+		.dsc = {
+			.dsc_version_major = 1,
+			.dsc_version_minor = 1,
+			.pic_width = 1440,
+			.pic_height = 2880,
+			.slice_height = 16,
+			.slice_width = 720,
+			.slice_count = 2,
+			.bits_per_component = 8,
+			.bits_per_pixel = 8 << 4,
+			.block_pred_enable = true,
+		},
+	}, {
+		.mode = {
+			.clock = (1080 + 92 + 168 + 32) *
+				 (2160 + 730 + 25 + 1) * 60 / 1000,
+			.hdisplay = 1080,
+			.hsync_start = 1080 + 92,
+			.hsync_end = 1080 + 92 + 32,
+			.htotal = 1080 + 92 + 168 + 32,
+			.vdisplay = 2160,
+			.vsync_start = 2160 + 730,
+			.vsync_end = 2160 + 730 + 1,
+			.vtotal = 2160 + 730 + 25 + 1,
+			.width_mm = 68,
+			.height_mm = 136,
+		},
+		.dsc = {
+			.dsc_version_major = 1,
+			.dsc_version_minor = 1,
+			.pic_width = 1080,
+			.pic_height = 2160,
+			.slice_height = 16,
+			.slice_width = 540,
+			.slice_count = 2,
+			.bits_per_component = 8,
+			.bits_per_pixel = 8 << 4,
+			.block_pred_enable = true,
+		},
+	},
+};
+
+static const struct drm_dsc_config *
+sw43402_get_mode_dsc_config(struct mipi_dsi_device *dsi,
+			    const struct drm_display_mode *mode)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sw43402_modes); i++)
+		if (drm_mode_match(mode, &sw43402_modes[i].mode,
+				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK |
+				   DRM_MODE_MATCH_FLAGS))
+			return &sw43402_modes[i].dsc;
+
+	return NULL;
+}
 
 static int sw43402_get_modes(struct drm_panel *panel,
 			     struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector, &sw43402_mode);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sw43402_modes); i++) {
+		struct drm_display_mode *mode;
+
+		mode = drm_mode_duplicate(connector->dev, &sw43402_modes[i].mode);
+		if (!mode)
+			return i;
+
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		if (!i)
+			mode->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+	}
+
+	connector->display_info.width_mm = 68;
+	connector->display_info.height_mm = 136;
+
+	return ARRAY_SIZE(sw43402_modes);
 }
 
 
@@ -367,16 +453,10 @@ static int sw43402_probe(struct mipi_dsi_device *dsi)
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
-	/* DSC 1.1, config3: 720x16 slices, 2 slices, 8bpc/8bpp */
-	ctx->dsc.dsc_version_major = 1;
-	ctx->dsc.dsc_version_minor = 1;
-	ctx->dsc.slice_height = 16;
-	ctx->dsc.slice_width = 720;
-	ctx->dsc.slice_count = 2;
-	ctx->dsc.bits_per_component = 8;
-	ctx->dsc.bits_per_pixel = 8 << 4;
-	ctx->dsc.block_pred_enable = true;
+	/* Keep QHD preferred; the DSI host selects DSC geometry at mode commit. */
+	ctx->dsc = sw43402_modes[0].dsc;
 	dsi->dsc = &ctx->dsc;
+	dsi->get_mode_dsc_config = sw43402_get_mode_dsc_config;
 
 	ctx->base.prepare_prev_first = true;
 
