@@ -491,10 +491,10 @@
  * qcom/msm8998/joan/venus.mdt + .b00-.b04 (firmware-lge-joan); memory
  * comes from venus_mem reserved in msm8998.dtsi.
  *
- * Kept disabled: a full venus_core probe wedges the SoC into a watchdog
- * reset on joan (lg-v30-port docs/evidence/2026-09-26-venus, and again
- * on the r38 bench boot 2026-10-03).  A probe stopped before firmware
- * boot (stop_at=5) survives; the failing stage is still being bisected.
+ * Android keeps the modules behind a manual bring-up trigger. Without the
+ * MSM8998 NoC clocks, power domains and wrapper clock-gating fixes, a full
+ * probe can reset the SoC. Keep automatic loading off until the ported
+ * sequence has been validated on this board (see docs/joan-venus-bringup.md).
  */
 &venus {
 	/*

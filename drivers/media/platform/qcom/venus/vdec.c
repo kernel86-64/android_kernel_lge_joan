@@ -180,6 +180,20 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
 	return &fmt[i];
 }
 
+/*
+ * Smallest bitstream buffer handed to the firmware. Sized from the stream
+ * resolution alone, a client that sets no resolution gets an 8 KiB buffer, a
+ * real I-frame is truncated into it, and the msm8998 firmware then reads past
+ * its end: SMMU fault, firmware exception, failed recovery and a whole-SoC
+ * reset (LG V30 bench, 2026-10-06). The vendor driver never sizes it that
+ * way -- msm_vdec's get_frame_size_compressed() uses the codec's maximum
+ * macroblocks per frame -- so floor it at what this formula gives 1280x720.
+ */
+static u32 vdec_min_input_size(u32 pixfmt)
+{
+	return venus_helper_get_framesz(pixfmt, 1280, 720);
+}
+
 static const struct venus_format *
 vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
@@ -230,7 +244,8 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 		pfmt[0].bytesperline = ALIGN(stride, 128);
 	} else {
 		pfmt[0].sizeimage = clamp_t(u32, pfmt[0].sizeimage, 0, SZ_8M);
-		pfmt[0].sizeimage = max(pfmt[0].sizeimage, szimage);
+		pfmt[0].sizeimage = max3(pfmt[0].sizeimage, szimage,
+					 vdec_min_input_size(pixmp->pixelformat));
 		pfmt[0].bytesperline = 0;
 	}
 
@@ -492,6 +507,22 @@ static int vdec_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 	return 0;
 }
 
+static int vdec_g_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
+{
+	struct venus_inst *inst = to_inst(file);
+	struct v4l2_captureparm *cap = &a->parm.capture;
+
+	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		return -EINVAL;
+
+	memset(cap, 0, sizeof(*cap));
+	cap->capability = V4L2_CAP_TIMEPERFRAME;
+	cap->timeperframe = inst->timeperframe;
+
+	return 0;
+}
+
 static int vdec_enum_framesizes(struct file *file, void *fh,
 				struct v4l2_frmsizeenum *fsize)
 {
@@ -574,10 +605,14 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
 		 */
 
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+		if (inst->core->res->eos_real_buf) {
+			fdata.device_addr = inst->core->eos_da;
+			fdata.alloc_len = VENUS_EOS_BUF_SIZE;
+		} else if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
 			fdata.device_addr = 0;
-		else
+		} else {
 			fdata.device_addr = 0xdeadb000;
+		}
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
@@ -620,6 +655,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 	.vidioc_s_parm = vdec_s_parm,
+	.vidioc_g_parm = vdec_g_parm,
 	.vidioc_enum_framesizes = vdec_enum_framesizes,
 	.vidioc_subscribe_event = vdec_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
@@ -978,7 +1014,8 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		sizes[0] = venus_helper_get_framesz(inst->fmt_out->pixfmt,
 						    inst->out_width,
 						    inst->out_height);
-		sizes[0] = max(sizes[0], inst->input_buf_size);
+		sizes[0] = max3(sizes[0], inst->input_buf_size,
+				vdec_min_input_size(inst->fmt_out->pixfmt));
 		inst->input_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, in_num);
 		inst->num_input_bufs = *num_buffers;
@@ -1267,6 +1304,15 @@ static int vdec_stop_output(struct venus_inst *inst)
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
 		inst->codec_state = VENUS_DEC_STATE_SEEK;
+		/*
+		 * A seek ends any drain: forget a drain in flight, and let the
+		 * CAPTURE queue dequeue again after it returned the LAST buffer.
+		 * Without this, a drained-then-seeked decoder (looped playback)
+		 * fails every CAPTURE dequeue with -EPIPE.
+		 */
+		inst->drain_active = false;
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_vq(inst->fh.m2m_ctx,
+					V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE));
 		break;
 	case VENUS_DEC_STATE_INIT:
 	case VENUS_DEC_STATE_CAPTURE_SETUP:
