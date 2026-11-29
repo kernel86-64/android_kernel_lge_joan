@@ -1,3 +1,78 @@
+# LG V30 (joan) mainline Linux 7.3 kernel
+
+This repository's `port-7.3-android` branch is the mainline-based kernel for
+[LineageOS 24.0 / Android 17 on H930DS](https://github.com/kernel86-64/android_device_lge_joan).
+Project status updated 2026-11-29. The observed test phone runs `7.3.0+ #42`;
+its build number/date identify the installed kernel more reliably than cached
+ZIP filenames or Android build timestamps. Other V30 variants are unvalidated.
+
+## Bring-up state
+
+- DRM/MSM DPU scanout and LG SW43402 OLED, touch, brightness and AOD work.
+  KGSL/ION provide the current Adreno 540 GLES/Vulkan stack outside this tree;
+  `msm.separate_gpu_kms=1` keeps DRM display ownership separate from KGSL.
+- Wi-Fi/BT, modem/QRTR, audio, libcamera/CAMSS cameras, torch, SLPI/IIO sensors,
+  haptics, charging and ADB have been brought up with the matching device/vendor
+  trees. Firmware/HAL support is a system integration result, not supplied by
+  this kernel alone.
+- QSEE raw SCM calls are exported for the device tree's `qseecom_joan.ko`;
+  `fpc1020_tee.ko` provides fingerprint reset/power/IRQ control while the secure
+  app owns the sensor transactions. PIN verification uses hardware Gatekeeper.
+- `CONFIG_CHR_DEV_SG=m` and the legacy read-only CAF `UFS_IOCTL_QUERY` descriptor
+  operation (`0x5388`) support the RPMB listener. It uses
+  `ufshcd_query_descriptor_retry` with SCSI runtime-PM get/put around the query.
+- The current test phone reaches Android with ext4/FBE userdata retained and
+  no scratch or overlayfs mounts. Removing scratch preserved all other logical
+  partition sizes/extents. This does not remove the need to test PIN unlock.
+
+## Open work
+
+Intermittent reboots, historically every 30 minutes to two hours, remain open.
+KGSL/GPU hangs are a working hypothesis; no cause has been established.
+`CONFIG_PSTORE`, console/pmsg and ramoops are enabled in `joan_defconfig`;
+capture host logcat and kernel streams as well as post-reboot pstore before
+changing the suspected subsystem. Do not treat a USB disconnect as a confirmed
+reboot without comparing boot IDs. Long suspend/battery-life validation is open.
+
+GNSS userspace, IMS/VoLTE and USB-C role/alt-mode support are incomplete.
+SELinux remains permissive in the Android product. The Android KeyMint service
+is still the AOSP reference implementation, separate from legacy TZ Gatekeeper.
+
+The test handset's fingerprint sometimes reports unavailable on contact despite
+IRQ activity and healthy QSEE listeners. A known intermittent flex connection
+is suspected; software/TEE faults are not excluded. Driver registration and IRQ
+counts alone cannot validate image capture or biometric authentication.
+
+## Local resolution work versus the published revision
+
+The published baseline selects 1440x2880 at about 60 Hz. Pending local changes
+add a second physical 1080x2160 mode using LG's SW43402 DRS timings, `0x3d=1`
+and 540x16 DSC slices (QHD keeps 720x16). MSM DSI validates immutable per-mode
+DSC templates and copies the selected template only at mode commit.
+
+The later local test build #42 advertises both modes and was observed running
+FHD/420 dpi in Android, including DOZE. The corresponding kernel source changes
+are not included in this documentation-only commit. Matching vendor density
+configuration is required. Repeated switching, touch alignment and long sleep
+validation are still pending; 720p has not been implemented.
+
+## Build integration
+
+The device manifest pins this kernel and external KGSL/ION sources. Use
+`joan_defconfig`; Lineage builds the external modules through the device tree,
+with outputs under `KERNEL_OBJ/external`. QSEECom/FPC sources live under
+`device/lge/joan/qseecom/kmod`, and ION supplies the QSEECOM CMA heap.
+Kernel and module ABI/config/toolchain must match the installed userspace stack.
+See the device README for the complete manifest, patches and OTA build flow.
+
+Incremental work must retain out, ccache and the normal dependency graph. Inspect
+narrow dry runs before compiling; do not clean out or hand-pack a mix of cached
+artifacts. Do not modify the historical Linux 6.18 reference tree/artifacts.
+
+The rest of this file is the inherited Android Common Kernel contribution guide.
+
+---
+
 # How do I submit patches to Android Common Kernels
 
 1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
