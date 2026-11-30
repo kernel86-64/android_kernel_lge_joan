@@ -99,3 +99,17 @@ implemented. No constrained high-speed sessions/batching are advertised.
 Spontaneous resets remain unresolved; the latest resets have no captured
 panic/pstore identifying their cause. The production vendor Codec2 service
 still needs validation; the debug composite service is not shipped.
+
+## QHD image-content validation
+
+The original QHD ROI at (1048,1026) produced strong alternating-row artifacts
+and a color cast in real scenes, despite complete captures and decodable
+MP4s. The same defects appeared through RDI/Software ISP; sensor color bars
+were clean. Moving the QHD ROI vertically by two rows to (1048,1024), with
+its end coordinate adjusted to preserve 2560x1440, removed the regular stripes
+on device. This is measured alignment sensitivity, not a sensor datasheet
+claim. A four-second Camera2 Surface recording then completed at ~60.016
+FPS capture with EOS, no camera/mux errors and full error-free decoding.
+The native ROI still narrows field of view; color/black-level tuning and
+wide-field QHD60 remain separate work. Captures without inspecting real
+image content must not be presented as complete mode bring-up.

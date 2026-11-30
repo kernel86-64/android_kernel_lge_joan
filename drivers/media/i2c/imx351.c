@@ -636,7 +636,7 @@ static const struct imx351_mode imx351_modes[] = {
 	{
 		.width = 2560,
 		.height = 1440,
-		.crop = { .left = 1048, .top = 1026, .width = 2560, .height = 1440 },
+		.crop = { .left = 1048, .top = 1024, .width = 2560, .height = 1440 },
 		.line_length = 6032,
 		.frame_length = 1790,
 		.pixel_rate = 648000000,
