@@ -8,6 +8,7 @@
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -264,13 +265,13 @@ static int load_scale_v1(struct venus_inst *inst)
 	unsigned int num_rows = core->res->freq_tbl_size;
 	unsigned long freq = table[0].freq;
 	struct device *dev = core->dev;
-	u32 mbs_per_sec;
+	u32 enc_mbs, mbs_per_sec;
 	unsigned int i;
 	int ret = 0;
 
 	mutex_lock(&core->lock);
-	mbs_per_sec = load_per_type(core, VIDC_SESSION_TYPE_ENC) +
-		      load_per_type(core, VIDC_SESSION_TYPE_DEC);
+	enc_mbs = load_per_type(core, VIDC_SESSION_TYPE_ENC);
+	mbs_per_sec = enc_mbs + load_per_type(core, VIDC_SESSION_TYPE_DEC);
 
 	if (mbs_per_sec > core->res->max_load)
 		dev_warn(dev, "HW is overloaded, needed: %d max: %d\n",
@@ -288,6 +289,14 @@ static int load_scale_v1(struct venus_inst *inst)
 	}
 
 set_freq:
+	/* At 720p240 / 1440p60 and above, MSM8998 encoding needs the top
+	 * characterized rate. The shared table otherwise chooses 444 MHz;
+	 * repeated-buffer tests measured ~214-228 FPS there versus 260 FPS
+	 * at the existing 533 MHz point. Decoder-only votes are unchanged.
+	 */
+	if (enc_mbs >= 864000 &&
+	    of_device_is_compatible(core->dev->of_node, "qcom,msm8998-venus"))
+		freq = max(freq, table[0].freq);
 
 	ret = core_clks_set_rate(core, freq);
 	if (ret) {

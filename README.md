@@ -2,11 +2,24 @@
 
 This repository's `port-7.3-android` branch is the mainline-based kernel for
 [LineageOS 24.0 / Android 17 on H930DS](https://github.com/kernel86-64/android_device_lge_joan).
-Project status updated 2026-11-29. The observed test phone runs `7.3.0+ #42`;
+Project status updated 2026-11-30. The observed test phone runs `7.3.0+ #43`
+with the corrected Spectra color driver loaded as a temporary test module;
 its build number/date identify the installed kernel more reliably than cached
 ZIP filenames or Android build timestamps. Other V30 variants are unvalidated.
 
+Subsequent builds use `CONFIG_LOCALVERSION="-k64"` as the custom kernel
+name. Build/install all in-tree and out-of-tree modules against that same
+release. The already-built and installed Spectra test image predates this
+branding change and retains `7.3.0+` for the installed vendor modules.
+
 ## Bring-up state
+
+- Spectra180 / VFE48 PIX captures color NV12 with full-size IMX351 input.
+  Short native captures passed at 4K30/QHD60/1080p120/720p240. Matching
+  libcamera supports Aperture preview/JPEGs; a native MediaCodec harness
+  records real camera MP4s through Venus, with lower measured throughput.
+  Exact-width 2328x1744/60, app high-speed recording and stock tuning remain
+  unfinished. See [ISP bring-up](docs/joan-spectra180-bringup.md).
 
 - DRM/MSM DPU scanout and LG SW43402 OLED, touch, brightness and AOD work.
   KGSL/ION provide the current Adreno 540 GLES/Vulkan stack outside this tree;
@@ -22,8 +35,9 @@ ZIP filenames or Android build timestamps. Other V30 variants are unvalidated.
   operation (`0x5388`) support the RPMB listener. It uses
   `ufshcd_query_descriptor_retry` with SCSI runtime-PM get/put around the query.
 - The current test phone reaches Android with ext4/FBE userdata retained and
-  no scratch or overlayfs mounts. Removing scratch preserved all other logical
-  partition sizes/extents. This does not remove the need to test PIN unlock.
+  no scratch logical partition. A temporary RAM overlay on /vendor/lib64
+  restores three GPS/Widevine libraries until the matching vendor image is
+  installed. Removing scratch preserved other partition sizes/extents.
 
 ## Open work
 

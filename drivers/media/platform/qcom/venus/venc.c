@@ -1158,6 +1158,13 @@ static int venc_queue_setup(struct vb2_queue *q,
 		*num_planes = inst->fmt_cap->num_planes;
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
+
+		/* Imported buffers enter registeredbufs only at their first QBUF.
+		 * Static HFI sessions require the whole capture pool to be
+		 * registered before LOAD_RESOURCES.
+		 */
+		q->min_queued_buffers = q->memory == VB2_MEMORY_DMABUF ?
+					*num_buffers : 1;
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
 						    inst->width,
 						    inst->height);
