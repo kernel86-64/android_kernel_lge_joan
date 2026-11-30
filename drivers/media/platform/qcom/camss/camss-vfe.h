@@ -14,6 +14,7 @@
 #include <linux/spinlock_types.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-subdev.h>
 
 #include "camss-video.h"
@@ -99,6 +100,7 @@ struct vfe_line {
 struct vfe_device;
 
 struct vfe_hw_ops {
+	void (*set_isp_wb)(struct vfe_device *vfe, u16 red, u16 blue);
 	void (*enable_irq)(struct vfe_device *vfe);
 	void (*global_reset)(struct vfe_device *vfe);
 	u32 (*hw_version)(struct vfe_device *vfe);
@@ -146,14 +148,21 @@ struct vfe_subdev_resources {
 struct vfe_device {
 	struct camss *camss;
 	u8 id;
+	/* Experimental VFE48 PIX path; RDI remains available when PIX is idle. */
+	bool bayer_isp;
+	bool isp_color;
+	struct v4l2_ctrl_handler isp_ctrls;
+	struct v4l2_ctrl *isp_wb[2];
+	u16 isp_red, isp_blue;
+	bool pix_streaming;
 	void __iomem *base;
 	void __iomem *vbif_base;
 	/*
-	 * sizeimage of the active output. VFE 4.7/4.8 need it to compute the
-	 * write-master address limits, and ops_gen1->wm_set_{ping,pong}_addr()
-	 * are only handed an address.
+	 * Per-WM buffer extents for VFE48 ping/pong address limits. One vb2
+	 * plane can back two write masters (NV12); independent streams must
+	 * not overwrite each other's extents when a buffer is requeued.
 	 */
-	u32 sizeimage;
+	u32 wm_sizeimage[MSM_VFE_IMAGE_MASTERS_NUM];
 	/* One always-mapped page that idle write masters are parked on. */
 	void *scratch;
 	dma_addr_t scratch_iova;

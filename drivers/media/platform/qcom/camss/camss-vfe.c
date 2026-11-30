@@ -12,6 +12,8 @@
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/mutex.h>
+#include <linux/module.h>
+#include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -26,6 +28,10 @@
 #include "camss.h"
 
 #define MSM_VFE_NAME "msm_vfe"
+
+static unsigned int vfe48_isp;
+module_param(vfe48_isp, uint, 0444);
+MODULE_PARM_DESC(vfe48_isp, "MSM8998 ISP test: 0=off, 1=monochrome, 2=fixed IMX351 color");
 
 /* VFE reset timeout */
 #define VFE_RESET_TIMEOUT_MS 50
@@ -283,10 +289,40 @@ const struct camss_formats vfe_formats_pix_845 = {
 	.formats = formats_rdi_845
 };
 
+/* Separate ingress and memory formats: RAW must never be a PIX DMA format. */
+static const struct camss_format_info formats_bayer_isp_sink[] = {
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, 10, V4L2_PIX_FMT_SRGGB10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, 10, V4L2_PIX_FMT_SGRBG10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, 10, V4L2_PIX_FMT_SBGGR10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, 10, V4L2_PIX_FMT_SGBRG10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+};
+
+static const struct camss_format_info formats_bayer_isp_video[] = {
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+};
+
+static const struct camss_formats vfe_formats_bayer_isp_sink = {
+	.nformats = ARRAY_SIZE(formats_bayer_isp_sink),
+	.formats = formats_bayer_isp_sink,
+};
+
+static bool vfe_bayer_isp_line(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_PIX && to_vfe(line)->bayer_isp;
+}
+
 static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 			    unsigned int index, u32 src_req_code)
 {
 	struct vfe_device *vfe = to_vfe(line);
+
+	if (vfe_bayer_isp_line(line))
+		return index ? 0 : MEDIA_BUS_FMT_YUYV8_1_5X8;
 
 	switch (vfe->camss->res->version) {
 	case CAMSS_8x16:
@@ -961,6 +997,16 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 					    &pixel_clock[i]);
 		if (ret)
 			pixel_clock[i] = 0;
+		if (i == VFE_LINE_PIX && vfe->bayer_isp && pixel_clock[i]) {
+			struct vfe_line *line = &vfe->line[i];
+			u8 bpp = camss_format_get_bpp(line->formats, line->nformats,
+						     line->fmt[MSM_VFE_PAD_SINK].code);
+
+			ret = camss_get_csi_pixel_clock(&line->subdev.entity, bpp,
+						 &pixel_clock[i]);
+			if (ret)
+				return ret;
+		}
 	}
 
 	for (i = 0; i < vfe->nclocks; i++) {
@@ -1042,6 +1088,16 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 					    &pixel_clock[i]);
 		if (ret)
 			pixel_clock[i] = 0;
+		if (i == VFE_LINE_PIX && vfe->bayer_isp && pixel_clock[i]) {
+			struct vfe_line *line = &vfe->line[i];
+			u8 bpp = camss_format_get_bpp(line->formats, line->nformats,
+						     line->fmt[MSM_VFE_PAD_SINK].code);
+
+			ret = camss_get_csi_pixel_clock(&line->subdev.entity, bpp,
+						 &pixel_clock[i]);
+			if (ret)
+				return ret;
+		}
 	}
 
 	for (i = 0; i < vfe->nclocks; i++) {
@@ -1352,12 +1408,19 @@ static void vfe_try_format(struct vfe_line *line,
 			if (fmt->code == line->formats[i].code)
 				break;
 
-		/* If not found, use UYVY as default */
+		/* Keep the legacy YUV default outside the Bayer test path. */
 		if (i >= line->nformats)
-			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+			fmt->code = vfe_bayer_isp_line(line) ? line->formats[0].code :
+							    MEDIA_BUS_FMT_UYVY8_1X16;
 
-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
-		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+		if (vfe_bayer_isp_line(line)) {
+			/* IMX351 full/binned/ROI inputs fit one VFE48 encoder stripe. */
+			fmt->width = clamp_t(u32, fmt->width, 16, 4656) & ~1;
+			fmt->height = clamp_t(u32, fmt->height, 4, 3492) & ~1;
+		} else {
+			fmt->width = clamp_t(u32, fmt->width, 1, 8191);
+			fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+		}
 
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -1386,6 +1449,11 @@ static void vfe_try_format(struct vfe_line *line,
 	}
 
 	fmt->colorspace = V4L2_COLORSPACE_SRGB;
+	if (vfe_bayer_isp_line(line) && pad == MSM_VFE_PAD_SRC) {
+		fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+	}
 }
 
 /*
@@ -1455,9 +1523,22 @@ static void vfe_try_crop(struct vfe_line *line,
 	if (rect->height + rect->top > compose->height)
 		rect->top = compose->height - rect->height;
 
-	/* wm in line based mode writes multiple of 16 horizontally */
-	rect->left += (rect->width & 0xf) >> 1;
-	rect->width &= ~0xf;
+	if (vfe_bayer_isp_line(line)) {
+		rect->left &= ~1;
+		rect->top &= ~1;
+		rect->height &= ~1;
+	}
+
+	if (vfe_bayer_isp_line(line)) {
+		/* NV12 has even visible dimensions. The write-master burst
+		 * alignment is carried by bytesperline, not a crop of the image.
+		 */
+		rect->width &= ~1;
+	} else {
+		/* Preserve the legacy packed-YUV line-mode crop alignment. */
+		rect->left += (rect->width & 0xf) >> 1;
+		rect->width &= ~0xf;
+	}
 
 	if (rect->width < 16) {
 		rect->left = 0;
@@ -1795,10 +1876,24 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	int i, j;
 	int ret;
 
-	if (!res->vfe.line_num)
+	if (!res->vfe.line_num || vfe48_isp > 2)
 		return -EINVAL;
 
 	vfe->res = &res->vfe;
+	if (vfe48_isp && camss->res->version == CAMSS_8998 && id == 0) {
+		struct vfe_subdev_resources *isp_res;
+
+		isp_res = devm_kmemdup(dev, vfe->res, sizeof(*isp_res), GFP_KERNEL);
+		if (!isp_res)
+			return -ENOMEM;
+		isp_res->line_num = VFE_LINE_NUM_MAX;
+		isp_res->formats_pix = &vfe_formats_bayer_isp_sink;
+		vfe->res = isp_res;
+		vfe->bayer_isp = true;
+		vfe->isp_color = vfe48_isp == 2;
+		dev_warn(dev, "experimental VFE0 Bayer ISP enabled; fixed %s test settings\n",
+			 vfe->isp_color ? "IMX351 color" : "monochrome");
+	}
 	vfe->res->hw_ops->subdev_init(dev, vfe);
 
 	/* Power domain */
@@ -1924,8 +2019,8 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 		init_completion(&l->output.reg_update);
 
 		if (i == VFE_LINE_PIX) {
-			l->nformats = res->vfe.formats_pix->nformats;
-			l->formats = res->vfe.formats_pix->formats;
+			l->nformats = vfe->res->formats_pix->nformats;
+			l->formats = vfe->res->formats_pix->formats;
 		} else {
 			l->nformats = res->vfe.formats_rdi->nformats;
 			l->formats = res->vfe.formats_rdi->formats;
@@ -2058,6 +2153,30 @@ static int vfe_bpl_align_pix(struct vfe_device *vfe)
  *
  * Return 0 on success or a negative error code otherwise
  */
+static int vfe_isp_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vfe_device *vfe = container_of(ctrl->handler, struct vfe_device,
+					    isp_ctrls);
+	unsigned long flags;
+
+	/* Stream enable/disable owns the clocks and takes this same mutex. */
+	mutex_lock(&vfe->stream_lock);
+	vfe->isp_red = vfe->isp_wb[0]->val;
+	vfe->isp_blue = vfe->isp_wb[1]->val;
+	if (vfe->pix_streaming) {
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		vfe->res->hw_ops->set_isp_wb(vfe, vfe->isp_red, vfe->isp_blue);
+		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+	}
+	mutex_unlock(&vfe->stream_lock);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops vfe_isp_ctrl_ops = {
+	.s_ctrl = vfe_isp_s_ctrl,
+};
+
 int msm_vfe_register_entities(struct vfe_device *vfe,
 			      struct v4l2_device *v4l2_dev)
 {
@@ -2067,6 +2186,23 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 	struct camss_video *video_out;
 	int ret;
 	int i;
+
+	if (vfe->bayer_isp) {
+		vfe->isp_red = 128;
+		vfe->isp_blue = 128;
+		v4l2_ctrl_handler_init(&vfe->isp_ctrls, 2);
+		/* Demosaic white balance is an unsigned Q7 multiplier. */
+		vfe->isp_wb[0] = v4l2_ctrl_new_std(&vfe->isp_ctrls,
+			&vfe_isp_ctrl_ops, V4L2_CID_RED_BALANCE, 32, 1024, 1, 128);
+		vfe->isp_wb[1] = v4l2_ctrl_new_std(&vfe->isp_ctrls,
+			&vfe_isp_ctrl_ops, V4L2_CID_BLUE_BALANCE, 32, 1024, 1, 128);
+		if (vfe->isp_ctrls.error) {
+			ret = vfe->isp_ctrls.error;
+			v4l2_ctrl_handler_free(&vfe->isp_ctrls);
+			return ret;
+		}
+		v4l2_ctrl_cluster(ARRAY_SIZE(vfe->isp_wb), vfe->isp_wb);
+	}
 
 	for (i = 0; i < vfe->res->line_num; i++) {
 		char name[32];
@@ -2086,6 +2222,8 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 				 MSM_VFE_NAME, vfe->id, "rdi", i);
 
 		v4l2_set_subdevdata(sd, &vfe->line[i]);
+		if (vfe_bayer_isp_line(&vfe->line[i]))
+			sd->ctrl_handler = &vfe->isp_ctrls;
 
 		ret = vfe_init_formats(sd, NULL);
 		if (ret < 0) {
@@ -2122,6 +2260,10 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		video_out->nformats = vfe->line[i].nformats;
 		video_out->formats = vfe->line[i].formats;
+		if (vfe_bayer_isp_line(&vfe->line[i])) {
+			video_out->nformats = ARRAY_SIZE(formats_bayer_isp_video);
+			video_out->formats = formats_bayer_isp_video;
+		}
 
 		snprintf(name, ARRAY_SIZE(name), "%s%d_%s%d",
 			 MSM_VFE_NAME, vfe->id, "video", i);
@@ -2165,6 +2307,9 @@ error_init:
 		media_entity_cleanup(&sd->entity);
 	}
 
+	if (vfe->bayer_isp)
+		v4l2_ctrl_handler_free(&vfe->isp_ctrls);
+
 	return ret;
 }
 
@@ -2175,6 +2320,9 @@ error_init:
 void msm_vfe_unregister_entities(struct vfe_device *vfe)
 {
 	int i;
+
+	if (vfe->bayer_isp)
+		v4l2_ctrl_handler_free(&vfe->isp_ctrls);
 
 	mutex_destroy(&vfe->power_lock);
 	mutex_destroy(&vfe->stream_lock);

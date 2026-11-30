@@ -111,6 +111,8 @@ int vfe_gen1_disable(struct vfe_line *line)
 		vfe->ops_gen1->bus_enable_wr_if(vfe, 0);
 
 	vfe->stream_count--;
+	if (line->id == VFE_LINE_PIX)
+		vfe->pix_streaming = false;
 
 	mutex_unlock(&vfe->stream_lock);
 
@@ -121,6 +123,7 @@ static void vfe_output_init_addrs(struct vfe_device *vfe,
 				  struct vfe_output *output, u8 sync,
 				  struct vfe_line *line)
 {
+	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
 	u32 ping_addr;
 	u32 pong_addr;
 	unsigned int i;
@@ -128,6 +131,8 @@ static void vfe_output_init_addrs(struct vfe_device *vfe,
 	output->gen1.active_buf = 0;
 
 	for (i = 0; i < output->wm_num; i++) {
+		u32 size = pix->plane_fmt[i].sizeimage;
+
 		if (output->buf[0])
 			ping_addr = output->buf[0]->addr[i];
 		else
@@ -138,7 +143,16 @@ static void vfe_output_init_addrs(struct vfe_device *vfe,
 		else
 			pong_addr = ping_addr;
 
-		vfe->sizeimage = line->video_out.active_fmt.fmt.pix_mp.plane_fmt[i].sizeimage;
+		/* NV formats use one vb2 plane but two write masters. */
+		if (pix->pixelformat == V4L2_PIX_FMT_NV12 ||
+		    pix->pixelformat == V4L2_PIX_FMT_NV21 ||
+		    pix->pixelformat == V4L2_PIX_FMT_NV16 ||
+		    pix->pixelformat == V4L2_PIX_FMT_NV61) {
+			u32 luma = pix->plane_fmt[0].bytesperline * pix->height;
+
+			size = i ? pix->plane_fmt[0].sizeimage - luma : luma;
+		}
+		vfe->wm_sizeimage[output->wm_idx[i]] = size;
 		vfe->ops_gen1->wm_set_ping_addr(vfe, output->wm_idx[i], ping_addr);
 		vfe->ops_gen1->wm_set_pong_addr(vfe, output->wm_idx[i], pong_addr);
 		if (sync)
@@ -358,6 +372,15 @@ int vfe_gen1_enable(struct vfe_line *line)
 
 	mutex_lock(&vfe->stream_lock);
 
+	/* The initial Bayer path owns the VFE's shared processing/UB state. */
+	if (vfe->bayer_isp && vfe->stream_count &&
+	    (line->id == VFE_LINE_PIX || vfe->pix_streaming)) {
+		mutex_unlock(&vfe->stream_lock);
+		return -EBUSY;
+	}
+	if (line->id == VFE_LINE_PIX)
+		vfe->pix_streaming = true;
+
 	if (!vfe->stream_count) {
 		vfe->ops_gen1->enable_irq_common(vfe);
 		vfe->ops_gen1->bus_enable_wr_if(vfe, 1);
@@ -391,6 +414,8 @@ error_get_output:
 		vfe->ops_gen1->bus_enable_wr_if(vfe, 0);
 
 	vfe->stream_count--;
+	if (line->id == VFE_LINE_PIX)
+		vfe->pix_streaming = false;
 
 	mutex_unlock(&vfe->stream_lock);
 

@@ -4926,6 +4926,37 @@ int camss_get_pixel_clock(struct media_entity *entity, u64 *pixel_clock)
 	return 0;
 }
 
+/* Sensor VT timing includes blanking; PIX needs the CSI payload pixel rate. */
+int camss_get_csi_pixel_clock(struct media_entity *entity, unsigned int bpp,
+			      u64 *pixel_clock)
+{
+	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+	struct media_pad *pad = camss_find_sensor_pad(entity);
+	struct fwnode_handle *endpoint;
+	struct v4l2_subdev *sd;
+	s64 link_freq;
+	int ret;
+
+	if (!pad || !bpp)
+		return -EINVAL;
+	sd = media_entity_to_v4l2_subdev(pad->entity);
+	endpoint = fwnode_graph_get_next_endpoint(dev_fwnode(sd->dev), NULL);
+	if (!endpoint)
+		return -ENODEV;
+	ret = v4l2_fwnode_endpoint_parse(endpoint, &ep);
+	fwnode_handle_put(endpoint);
+	if (ret)
+		return ret;
+	if (!ep.bus.mipi_csi2.num_data_lanes)
+		return -EINVAL;
+	link_freq = v4l2_get_link_freq(pad, bpp,
+				      2 * ep.bus.mipi_csi2.num_data_lanes);
+	if (link_freq < 0)
+		return link_freq;
+	*pixel_clock = div_u64(link_freq * 2 * ep.bus.mipi_csi2.num_data_lanes, bpp);
+	return 0;
+}
+
 int camss_pm_domain_on(struct camss *camss, int id)
 {
 	int ret = 0;
@@ -5673,6 +5704,9 @@ static int camss_probe(struct platform_device *pdev)
 		goto err_genpd_cleanup;
 
 	camss->media_dev.dev = camss->dev;
+	/* Keep the media API identity stable for standalone driver testing. */
+	strscpy(camss->media_dev.driver_name, "qcom-camss",
+		sizeof(camss->media_dev.driver_name));
 	strscpy(camss->media_dev.model, "Qualcomm Camera Subsystem",
 		sizeof(camss->media_dev.model));
 	camss->media_dev.ops = &camss_media_ops;

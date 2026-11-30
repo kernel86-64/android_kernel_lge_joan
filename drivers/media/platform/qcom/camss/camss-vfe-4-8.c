@@ -459,7 +459,7 @@ static void vfe_wm_set_ping_addr(struct vfe_device *vfe, u8 wm, u32 addr)
 {
 	writel_relaxed(addr,
 		       vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PING_ADDR(wm));
-	writel_relaxed(addr ? (addr + vfe->sizeimage) & 0xffffffe0 : 0,
+	writel_relaxed(addr ? (addr + vfe->wm_sizeimage[wm]) & 0xffffffe0 : 0,
 		       vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PING_ADDR_LIMIT(wm));
 }
 
@@ -467,7 +467,7 @@ static void vfe_wm_set_pong_addr(struct vfe_device *vfe, u8 wm, u32 addr)
 {
 	writel_relaxed(addr,
 		       vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PONG_ADDR(wm));
-	writel_relaxed(addr ? (addr + vfe->sizeimage) & 0xffffffe0 : 0,
+	writel_relaxed(addr ? (addr + vfe->wm_sizeimage[wm]) & 0xffffffe0 : 0,
 		       vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PONG_ADDR_LIMIT(wm));
 }
 
@@ -741,36 +741,67 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 	vfe_reg_set(vfe, VFE_0_IRQ_MASK_1, irq_en1);
 }
 
+/* CORE_CFG Bayer ordering; this is independent of the CSI RAW bit depth. */
+static int vfe_bayer_pattern(u32 code)
+{
+	switch (code) {
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		return 0;
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+		return 1;
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+		return 2;
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+		return 3;
+	default:
+		return -1;
+	}
+}
+
 static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
 {
+	static const u32 bayer_even[] = { 0xc9, 0x9c, 0xca, 0xac };
+	static const u32 bayer_odd[] = { 0xac, 0xca, 0x9c, 0xc9 };
+	u32 code = line->fmt[MSM_VFE_PAD_SINK].code;
+	int pattern = vfe_bayer_pattern(code);
 	u32 val, even_cfg, odd_cfg;
 
-	writel_relaxed(VFE_0_DEMUX_CFG_PERIOD, vfe->base + VFE_0_DEMUX_CFG);
+	if (pattern >= 0) {
+		/* Bayer uses a two-pixel period and Q10 unity channel gains. */
+		writel_relaxed(1, vfe->base + VFE_0_DEMUX_CFG);
+		val = 1024 | (1024 << 16);
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
+		even_cfg = bayer_even[pattern];
+		odd_cfg = bayer_odd[pattern];
+	} else {
+		writel_relaxed(VFE_0_DEMUX_CFG_PERIOD, vfe->base + VFE_0_DEMUX_CFG);
 
-	val = VFE_0_DEMUX_GAIN_0_CH0_EVEN | VFE_0_DEMUX_GAIN_0_CH0_ODD;
-	writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
+		val = VFE_0_DEMUX_GAIN_0_CH0_EVEN | VFE_0_DEMUX_GAIN_0_CH0_ODD;
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
 
-	val = VFE_0_DEMUX_GAIN_1_CH1 | VFE_0_DEMUX_GAIN_1_CH2;
-	writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
+		val = VFE_0_DEMUX_GAIN_1_CH1 | VFE_0_DEMUX_GAIN_1_CH2;
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
 
-	switch (line->fmt[MSM_VFE_PAD_SINK].code) {
-	case MEDIA_BUS_FMT_YUYV8_1X16:
-		even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_YUYV;
-		odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_YUYV;
-		break;
-	case MEDIA_BUS_FMT_YVYU8_1X16:
-		even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_YVYU;
-		odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_YVYU;
-		break;
-	case MEDIA_BUS_FMT_UYVY8_1X16:
-	default:
-		even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_UYVY;
-		odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_UYVY;
-		break;
-	case MEDIA_BUS_FMT_VYUY8_1X16:
-		even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_VYUY;
-		odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_VYUY;
-		break;
+		switch (line->fmt[MSM_VFE_PAD_SINK].code) {
+		case MEDIA_BUS_FMT_YUYV8_1X16:
+			even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_YUYV;
+			odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_YUYV;
+			break;
+		case MEDIA_BUS_FMT_YVYU8_1X16:
+			even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_YVYU;
+			odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_YVYU;
+			break;
+		case MEDIA_BUS_FMT_UYVY8_1X16:
+		default:
+			even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_UYVY;
+			odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_UYVY;
+			break;
+		case MEDIA_BUS_FMT_VYUY8_1X16:
+			even_cfg = VFE_0_DEMUX_EVEN_CFG_PATTERN_VYUY;
+			odd_cfg = VFE_0_DEMUX_ODD_CFG_PATTERN_VYUY;
+			break;
+		}
 	}
 
 	writel_relaxed(even_cfg, vfe->base + VFE_0_DEMUX_EVEN_CFG);
@@ -893,32 +924,42 @@ static void vfe_set_cgc_override(struct vfe_device *vfe, u8 wm, u8 enable)
 
 static void vfe_set_camif_cfg(struct vfe_device *vfe, struct vfe_line *line)
 {
+	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+	int pattern = vfe_bayer_pattern(line->fmt[MSM_VFE_PAD_SINK].code);
 	u32 val;
 
-	switch (line->fmt[MSM_VFE_PAD_SINK].code) {
-	case MEDIA_BUS_FMT_YUYV8_1X16:
-		val = VFE_0_CORE_CFG_PIXEL_PATTERN_YCBYCR;
-		break;
-	case MEDIA_BUS_FMT_YVYU8_1X16:
-		val = VFE_0_CORE_CFG_PIXEL_PATTERN_YCRYCB;
-		break;
-	case MEDIA_BUS_FMT_UYVY8_1X16:
-	default:
-		val = VFE_0_CORE_CFG_PIXEL_PATTERN_CBYCRY;
-		break;
-	case MEDIA_BUS_FMT_VYUY8_1X16:
-		val = VFE_0_CORE_CFG_PIXEL_PATTERN_CRYCBY;
-		break;
+	if (pattern >= 0) {
+		val = pattern;
+	} else {
+		/* Packed YUV422 has two samples per pixel; Bayer has one. */
+		width *= 2;
+		switch (line->fmt[MSM_VFE_PAD_SINK].code) {
+		case MEDIA_BUS_FMT_YUYV8_1X16:
+			val = VFE_0_CORE_CFG_PIXEL_PATTERN_YCBYCR;
+			break;
+		case MEDIA_BUS_FMT_YVYU8_1X16:
+			val = VFE_0_CORE_CFG_PIXEL_PATTERN_YCRYCB;
+			break;
+		case MEDIA_BUS_FMT_UYVY8_1X16:
+		default:
+			val = VFE_0_CORE_CFG_PIXEL_PATTERN_CBYCRY;
+			break;
+		case MEDIA_BUS_FMT_VYUY8_1X16:
+			val = VFE_0_CORE_CFG_PIXEL_PATTERN_CRYCBY;
+			break;
+		}
 	}
 
-	val |= VFE_0_CORE_CFG_COMPOSITE_REG_UPDATE_EN;
+	/* A single Bayer PIX pipeline needs individual register updates. */
+	if (!vfe->bayer_isp)
+		val |= VFE_0_CORE_CFG_COMPOSITE_REG_UPDATE_EN;
 	writel_relaxed(val, vfe->base + VFE_0_CORE_CFG);
 
-	val = line->fmt[MSM_VFE_PAD_SINK].width * 2 - 1;
+	val = width - 1;
 	val |= (line->fmt[MSM_VFE_PAD_SINK].height - 1) << 16;
 	writel_relaxed(val, vfe->base + VFE_0_CAMIF_FRAME_CFG);
 
-	val = line->fmt[MSM_VFE_PAD_SINK].width * 2 - 1;
+	val = width - 1;
 	writel_relaxed(val, vfe->base + VFE_0_CAMIF_WINDOW_WIDTH_CFG);
 
 	val = line->fmt[MSM_VFE_PAD_SINK].height - 1;
@@ -958,6 +999,8 @@ static void vfe_set_camif_cmd(struct vfe_device *vfe, u8 enable)
 	writel_relaxed(cmd, vfe->base + VFE_0_CAMIF_CMD);
 }
 
+#include "camss-vfe-4-8-isp.h"
+
 static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 {
 	u32 val_lens = VFE_0_MODULE_LENS_EN_DEMUX |
@@ -965,13 +1008,32 @@ static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 	u32 val_zoom = VFE_0_MODULE_ZOOM_EN_SCALE_ENC |
 		       VFE_0_MODULE_ZOOM_EN_CROP_ENC;
 
-	if (enable) {
+	if (vfe->bayer_isp) {
+		u32 mask_lens = val_lens | VFE48_MODULE_LENS_DEMOSAIC;
+		u32 val_color = VFE48_MODULE_COLOR_GAMMA |
+				VFE48_MODULE_COLOR_RGB_TO_YUV;
+
+		if (enable)
+			vfe48_isp_setup(vfe);
+		/* Chroma upsampling is for YUV ingress, not Bayer. */
+		vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, mask_lens);
+		vfe_reg_clr(vfe, VFE48_MODULE_COLOR_EN, val_color);
+		if (enable) {
+			vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN,
+				    VFE_0_MODULE_LENS_EN_DEMUX |
+				    VFE48_MODULE_LENS_DEMOSAIC);
+			vfe_reg_set(vfe, VFE48_MODULE_COLOR_EN, val_color);
+		}
+	} else if (enable) {
 		vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN, val_lens);
-		vfe_reg_set(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
 	} else {
 		vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, val_lens);
-		vfe_reg_clr(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
 	}
+
+	if (enable)
+		vfe_reg_set(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
+	else
+		vfe_reg_clr(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
 }
 
 static int vfe_camif_wait_for_stop(struct vfe_device *vfe, struct device *dev)
@@ -1206,6 +1268,7 @@ static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 }
 
 const struct vfe_hw_ops vfe_ops_4_8 = {
+	.set_isp_wb = vfe48_isp_set_wb,
 	.global_reset = vfe_global_reset,
 	.hw_version = vfe_hw_version,
 	.isr_read = vfe_isr_read,
