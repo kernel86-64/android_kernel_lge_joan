@@ -1527,5 +1527,6 @@ CONFIG_CORESIGHT_CPU_DEBUG=m
 CONFIG_CORESIGHT_CTI=m
 CONFIG_MEMTEST=y
 
-# Keep the release string identical to the modules on the vendor image.
+# k64 branding: build all in-tree and out-of-tree modules for the same release.
+CONFIG_LOCALVERSION="-k64"
 # CONFIG_LOCALVERSION_AUTO is not set
