@@ -329,6 +329,7 @@ static int vfe_get_output(struct vfe_line *line)
 	output->gen1.active_buf = 0;
 
 	switch (f->fmt.pix_mp.pixelformat) {
+	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV21:
 	case V4L2_PIX_FMT_NV16:
@@ -752,6 +753,7 @@ int vfe_word_per_line(u32 format, u32 width)
 	int val = 0;
 
 	switch (format) {
+	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV21:
 	case V4L2_PIX_FMT_NV16:

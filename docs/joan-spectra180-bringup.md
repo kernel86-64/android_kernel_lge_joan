@@ -239,3 +239,19 @@ implemented. No constrained high-speed sessions/batching are advertised.
 Spontaneous resets remain unresolved; the latest resets have no captured
 panic/pstore identifying their cause. The production vendor Codec2 service
 still needs validation; the debug composite service is not shipped.
+
+## Independent NV12M memory planes
+
+The experimental Bayer PIX node additionally exposes NV12M (fourcc NM12).
+Two write masters use independent plane addresses, strides and DMA extents;
+contiguous NV12 remains the preferred/default userspace format. This is
+only exposed by the optional VFE48 Bayer ISP topology, not legacy YUV PIX.
+
+Native module compilation passes. On installed #43, two-plane MMAP capture
+returned four 2328x1744 frames: stride 2336, Y 4,073,984 bytes, UV 2,036,992
+bytes per frame, total 24,443,904 bytes. Sensor color bars matched all
+6,090,048 visible bytes of the first frame from contiguous NV12 (ignoring
+row padding). Both captures completed and restored sensor/service state.
+This validates separate zero-offset planes, not direct Surface capture: the
+Android Surface's Y/UV gap and acquisition/completion still need integration.
+No userspace capture data_offset input is assumed or added to videobuf2.

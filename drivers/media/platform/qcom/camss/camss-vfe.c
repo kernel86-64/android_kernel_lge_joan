@@ -304,6 +304,9 @@ static const struct camss_format_info formats_bayer_isp_sink[] = {
 static const struct camss_format_info formats_bayer_isp_video[] = {
 	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
 	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12M, 2,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 8),
+	  PER_PLANE_DATA(1, 1, 1, 2, 1, 8) },
 };
 
 static const struct camss_formats vfe_formats_bayer_isp_sink = {

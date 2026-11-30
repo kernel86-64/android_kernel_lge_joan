@@ -329,6 +329,7 @@ static int vfe_word_per_line_by_pixel(u32 format, u32 pixel_per_line)
 	int val = 0;
 
 	switch (format) {
+	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV21:
 	case V4L2_PIX_FMT_NV16:
@@ -358,6 +359,11 @@ static void vfe_get_wm_sizes(struct v4l2_pix_format_mplane *pix, u8 plane,
 	*height = pix->height;
 
 	switch (pix->pixelformat) {
+	case V4L2_PIX_FMT_NV12M:
+		*bytesperline = pix->plane_fmt[plane].bytesperline;
+		if (plane == 1)
+			*height /= 2;
+		break;
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV21:
 		*bytesperline = pix->plane_fmt[0].bytesperline;
@@ -567,6 +573,7 @@ static void vfe_set_xbar_cfg(struct vfe_device *vfe, struct vfe_output *output,
 	u32 reg;
 
 	switch (p) {
+	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV21:
 	case V4L2_PIX_FMT_NV16:
@@ -587,7 +594,8 @@ static void vfe_set_xbar_cfg(struct vfe_device *vfe, struct vfe_output *output,
 				    reg);
 
 		reg = VFE_0_BUS_XBAR_CFG_x_M_PAIR_STREAM_EN;
-		if (p == V4L2_PIX_FMT_NV12 || p == V4L2_PIX_FMT_NV16)
+		if (p == V4L2_PIX_FMT_NV12M || p == V4L2_PIX_FMT_NV12 ||
+		    p == V4L2_PIX_FMT_NV16)
 			reg |= VFE_0_BUS_XBAR_CFG_x_M_PAIR_STREAM_SWAP_INTER_INTRA;
 
 		if (output->wm_idx[1] % 2 == 1)
@@ -852,7 +860,8 @@ static void vfe_set_scale_cfg(struct vfe_device *vfe, struct vfe_line *line)
 
 	input = line->fmt[MSM_VFE_PAD_SINK].height - 1;
 	output = line->compose.height - 1;
-	if (p == V4L2_PIX_FMT_NV12 || p == V4L2_PIX_FMT_NV21)
+	if (p == V4L2_PIX_FMT_NV12M || p == V4L2_PIX_FMT_NV12 ||
+	    p == V4L2_PIX_FMT_NV21)
 		output = line->compose.height / 2 - 1;
 	reg = (output << 16) | input;
 	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_CBCR_V_IMAGE_SIZE);
@@ -886,7 +895,8 @@ static void vfe_set_crop_cfg(struct vfe_device *vfe, struct vfe_line *line)
 
 	first = line->crop.top;
 	last = line->crop.top + line->crop.height - 1;
-	if (p == V4L2_PIX_FMT_NV12 || p == V4L2_PIX_FMT_NV21) {
+	if (p == V4L2_PIX_FMT_NV12M || p == V4L2_PIX_FMT_NV12 ||
+	    p == V4L2_PIX_FMT_NV21) {
 		first = line->crop.top / 2;
 		last = line->crop.top / 2 + line->crop.height / 2 - 1;
 	}
