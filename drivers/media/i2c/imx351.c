@@ -63,12 +63,37 @@
 enum imx351_link_freq {
 	IMX351_LINK_FREQ_660MHZ,
 	IMX351_LINK_FREQ_330MHZ,
+	IMX351_LINK_FREQ_510MHZ,
+	IMX351_LINK_FREQ_499_5MHZ,
+	IMX351_LINK_FREQ_529_5MHZ,
+	IMX351_LINK_FREQ_846MHZ,
 };
 
 static const s64 imx351_link_freqs[] = {
 	[IMX351_LINK_FREQ_660MHZ] = 660000000,
 	[IMX351_LINK_FREQ_330MHZ] = 330000000,
+	[IMX351_LINK_FREQ_510MHZ] = 510000000,
+	[IMX351_LINK_FREQ_499_5MHZ] = 499500000,
+	[IMX351_LINK_FREQ_529_5MHZ] = 529500000,
+	[IMX351_LINK_FREQ_846MHZ] = 846000000,
 };
+
+/* Read-only: changing the mode set while registered invalidates enumeration. */
+static unsigned int video_fps;
+module_param(video_fps, uint, 0444);
+MODULE_PARM_DESC(video_fps, "Experimental stock video modes: 0 (off), 60, 120, 240");
+
+static bool full_fov60;
+module_param(full_fov60, bool, 0444);
+MODULE_PARM_DESC(full_fov60, "Experimental full-field 2328x1744 binned mode at 60 FPS");
+
+static bool qhd60;
+module_param(qhd60, bool, 0444);
+MODULE_PARM_DESC(qhd60, "Experimental native 2560x1440 center-crop at 60 FPS");
+
+static bool hd240;
+module_param(hd240, bool, 0444);
+MODULE_PARM_DESC(hd240, "Experimental 1280x720 240 FPS ROI with 660 MHz CSI link");
 
 static const char * const imx351_supply_names[] = {
 	"dovdd",
@@ -102,6 +127,7 @@ struct imx351_mode {
 	enum imx351_link_freq link_freq;
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
+	u32 video_fps;	/* zero for the established still/preview modes */
 };
 
 /* LG's register lists, in the order its mm-camera writes them */
@@ -534,6 +560,8 @@ static const struct cci_reg_sequence imx351_mode_2328x1744[] = {
 	{ CCI_REG8(0x0219), 0x00 },
 };
 
+#include "imx351-video-modes.h"
+
 static const struct imx351_mode imx351_modes[] = {
 	{
 		.width = 4656,
@@ -556,6 +584,90 @@ static const struct imx351_mode imx351_modes[] = {
 		.link_freq = IMX351_LINK_FREQ_330MHZ,
 		.regs = imx351_mode_2328x1744,
 		.num_regs = ARRAY_SIZE(imx351_mode_2328x1744),
+	},
+	{
+		.width = 4656,
+		.height = 2620,
+		.crop = { .left = 0, .top = 436, .width = 4656, .height = 2620 },
+		.line_length = 6032,
+		.frame_length = 2688,
+		.pixel_rate = 504000000,
+		.link_freq = IMX351_LINK_FREQ_510MHZ,
+		.regs = imx351_mode_4656x2620,
+		.num_regs = ARRAY_SIZE(imx351_mode_4656x2620),
+		.video_fps = 30,
+	},
+	{
+		.width = 2328,
+		.height = 1312,
+		.crop = { .left = 0, .top = 432, .width = 4656, .height = 2624 },
+		.line_length = 3220,
+		.frame_length = 2600,
+		.pixel_rate = 504000000,
+		.link_freq = IMX351_LINK_FREQ_499_5MHZ,
+		.regs = imx351_mode_2328x1312_60,
+		.num_regs = ARRAY_SIZE(imx351_mode_2328x1312_60),
+		.video_fps = 60,
+	},
+	{
+		.width = 2328,
+		.height = 1312,
+		.crop = { .left = 0, .top = 432, .width = 4656, .height = 2624 },
+		.line_length = 3220,
+		.frame_length = 1384,
+		.pixel_rate = 537600000,
+		.link_freq = IMX351_LINK_FREQ_529_5MHZ,
+		.regs = imx351_mode_2328x1312_120,
+		.num_regs = ARRAY_SIZE(imx351_mode_2328x1312_120),
+		.video_fps = 120,
+	},
+	{
+		.width = 2020,
+		.height = 1136,
+		.crop = { .left = 308, .top = 608, .width = 4040, .height = 2272 },
+		.line_length = 2896,
+		.frame_length = 1208,
+		.pixel_rate = 840000000,
+		.link_freq = IMX351_LINK_FREQ_846MHZ,
+		.regs = imx351_mode_2020x1136_240,
+		.num_regs = ARRAY_SIZE(imx351_mode_2020x1136_240),
+		.video_fps = 240,
+	},
+	{
+		.width = 2560,
+		.height = 1440,
+		.crop = { .left = 1048, .top = 1026, .width = 2560, .height = 1440 },
+		.line_length = 6032,
+		.frame_length = 1790,
+		.pixel_rate = 648000000,
+		.link_freq = IMX351_LINK_FREQ_660MHZ,
+		.regs = imx351_mode_2560x1440_60,
+		.num_regs = ARRAY_SIZE(imx351_mode_2560x1440_60),
+		.video_fps = 60,
+	},
+	{
+		.width = 1280,
+		.height = 720,
+		.crop = { .left = 1048, .top = 1026, .width = 2560, .height = 1440 },
+		.line_length = 2896,
+		.frame_length = 1208,
+		.pixel_rate = 840000000,
+		.link_freq = IMX351_LINK_FREQ_660MHZ,
+		.regs = imx351_mode_1280x720_240,
+		.num_regs = ARRAY_SIZE(imx351_mode_1280x720_240),
+		.video_fps = 240,
+	},
+	{
+		.width = 2328,
+		.height = 1744,
+		.crop = { .left = 0, .top = 4, .width = 4656, .height = 3488 },
+		.line_length = 3220,
+		.frame_length = 2608,
+		.pixel_rate = 504000000,
+		.link_freq = IMX351_LINK_FREQ_499_5MHZ,
+		.regs = imx351_mode_2328x1744_60,
+		.num_regs = ARRAY_SIZE(imx351_mode_2328x1744_60),
+		.video_fps = 60,
 	},
 };
 
@@ -590,6 +702,30 @@ static inline struct imx351 *to_imx351(struct v4l2_subdev *sd)
 static bool imx351_mode_usable(struct imx351 *imx351,
 			       const struct imx351_mode *mode)
 {
+	if (mode->width == 2328 && mode->height == 1744) {
+		bool fast = full_fov60 && video_fps >= 60;
+
+		if (!!mode->video_fps != fast)
+			return false;
+	}
+	if (mode->width == 1280 && !hd240)
+		return false;
+	/* The cropped 720p mode replaces the over-budget stock CSI rate. */
+	if (mode->width == 2020 && hd240)
+		return false;
+	if (mode->width == 2560 && !qhd60)
+		return false;
+	if (mode->video_fps) {
+		if (!video_fps)
+			return false;
+		/* 60 and 120 FPS share a size, so expose only one timing. */
+		if (mode->video_fps == 60 && mode->width == 2328 &&
+		    mode->height == 1312 && video_fps != 60)
+			return false;
+		if (mode->video_fps > video_fps)
+			return false;
+	}
+
 	return imx351->link_freq_bitmap & BIT(mode->link_freq);
 }
 
@@ -644,6 +780,9 @@ static void imx351_update_limits(struct imx351 *imx351,
 	u32 vblank_def = mode->frame_length - mode->height;
 	u32 hblank = mode->line_length - mode->width;
 
+	/* Each mode has a fixed pixel rate from its PLL settings. */
+	__v4l2_ctrl_modify_range(imx351->pixel_rate, mode->pixel_rate,
+				 mode->pixel_rate, 1, mode->pixel_rate);
 	__v4l2_ctrl_s_ctrl_int64(imx351->pixel_rate, mode->pixel_rate);
 	__v4l2_ctrl_s_ctrl(imx351->link_freq, mode->link_freq);
 
@@ -1113,6 +1252,9 @@ static int imx351_probe(struct i2c_client *client)
 	struct imx351 *imx351;
 	unsigned int i;
 	int ret;
+
+	if (video_fps && video_fps != 60 && video_fps != 120 && video_fps != 240)
+		return dev_err_probe(dev, -EINVAL, "invalid video_fps parameter\n");
 
 	imx351 = devm_kzalloc(dev, sizeof(*imx351), GFP_KERNEL);
 	if (!imx351)

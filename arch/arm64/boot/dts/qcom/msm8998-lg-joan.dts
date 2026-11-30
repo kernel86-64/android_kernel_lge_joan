@@ -413,7 +413,9 @@
 		port {
 			imx351_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <660000000 330000000>;
+				link-frequencies = /bits/ 64 <660000000 330000000
+							 510000000 499500000
+							 529500000 846000000>;
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
