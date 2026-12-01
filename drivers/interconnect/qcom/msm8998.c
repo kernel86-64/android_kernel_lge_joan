@@ -1826,12 +1826,13 @@ static const struct qcom_icc_desc msm8998_bimc = {
 	.regmap_cfg = &msm8998_bimc_regmap_config,
 	.qos_offset = 0x8000,
 	/*
-	 * DDR at the 1804 MHz step cannot be left reliably: stepping down from
-	 * it after sustained traffic hangs the SoC. Stop at the 1555 MHz step
-	 * (12440 MB/s over the 8-byte EBI), which also covers the INT_MAX
-	 * initial vote held until sync_state().
+	 * Allow the full 1804 MHz LPDDR4X top step (14432 MB/s over the 8-byte
+	 * EBI). Verified on joan with full GUI + GLES3 load and repeated direct
+	 * downshifts from 1804 MHz down to 286-392 MHz (sync_state active) with
+	 * zero hangs or RAM integrity errors once the A5xx KGSL recovery Oops
+	 * was fixed.
 	 */
-	.bus_clk_max_rate = 1555000,
+	.bus_clk_max_rate = 1804000,
 	.bus_clk_test_rates = &bimc_test_rates,
 	.type = QCOM_ICC_BIMC,
 	.nodes = bimc_nodes,
