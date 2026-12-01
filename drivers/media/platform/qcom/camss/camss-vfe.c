@@ -1455,7 +1455,8 @@ static void vfe_try_format(struct vfe_line *line,
 	if (vfe_bayer_isp_line(line) && pad == MSM_VFE_PAD_SRC) {
 		fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
 		fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
-		fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+		fmt->xfer_func = to_vfe(line)->isp_color ?
+				 V4L2_XFER_FUNC_SRGB : V4L2_XFER_FUNC_NONE;
 	}
 }
 

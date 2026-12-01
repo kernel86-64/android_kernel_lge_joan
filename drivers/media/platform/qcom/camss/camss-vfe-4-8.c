@@ -1020,14 +1020,18 @@ static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 
 	if (vfe->bayer_isp) {
 		u32 mask_lens = val_lens | VFE48_MODULE_LENS_DEMOSAIC;
+		u32 mask_color = VFE48_MODULE_COLOR_CCM |
+				 VFE48_MODULE_COLOR_GAMMA |
+				 VFE48_MODULE_COLOR_RGB_TO_YUV;
 		u32 val_color = VFE48_MODULE_COLOR_GAMMA |
-				VFE48_MODULE_COLOR_RGB_TO_YUV;
+				VFE48_MODULE_COLOR_RGB_TO_YUV |
+				(vfe->isp_color ? VFE48_MODULE_COLOR_CCM : 0);
 
 		if (enable)
 			vfe48_isp_setup(vfe);
 		/* Chroma upsampling is for YUV ingress, not Bayer. */
 		vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, mask_lens);
-		vfe_reg_clr(vfe, VFE48_MODULE_COLOR_EN, val_color);
+		vfe_reg_clr(vfe, VFE48_MODULE_COLOR_EN, mask_color);
 		if (enable) {
 			vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN,
 				    VFE_0_MODULE_LENS_EN_DEMUX |
