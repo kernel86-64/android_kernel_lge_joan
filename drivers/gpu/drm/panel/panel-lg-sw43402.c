@@ -12,8 +12,10 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/suspend.h>
 
 #include <video/mipi_display.h>
 
@@ -47,6 +49,9 @@ struct sw43402_panel {
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
 	struct drm_dsc_config dsc;
+	struct notifier_block pm_nb;
+	bool in_system_suspend;
+	bool self_refresh;
 };
 
 static inline struct sw43402_panel *to_sw43402(struct drm_panel *panel)
@@ -94,12 +99,53 @@ static void sw43402_reset(struct sw43402_panel *ctx)
 	usleep_range(9000, 10000);
 }
 
+static int sw43402_pm_notifier(struct notifier_block *nb,
+			       unsigned long action, void *data)
+{
+	struct sw43402_panel *ctx = container_of(nb, struct sw43402_panel, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		ctx->in_system_suspend = true;
+		break;
+	case PM_POST_SUSPEND:
+		ctx->in_system_suspend = false;
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
 static int sw43402_prepare(struct drm_panel *panel)
 {
 	struct sw43402_panel *ctx = to_sw43402(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->link };
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
+
+	/*
+	 * Returning from system suspend while the panel stayed lit in GRAM
+	 * self-refresh (AOD / STATE_DOZE_SUSPEND): supplies and reset were
+	 * kept active, so skip the full reset and 290 ms power-on sequence.
+	 * Re-send TE and DSC PPS after DSI PHY re-enable so the next frame
+	 * updates seamlessly without blanking.
+	 */
+	if (ctx->self_refresh) {
+		ctx->self_refresh = false;
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_TEAR_ON);
+
+		ctx->link->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+		mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
+		ctx->link->mode_flags |= MIPI_DSI_MODE_LPM;
+
+		mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
+						    MIPI_DSI_COMPRESSION_DSC, 0);
+		return dsi_ctx.accum_err;
+	}
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(sw43402_supplies),
 				    ctx->supplies);
@@ -189,6 +235,18 @@ static int sw43402_unprepare(struct drm_panel *panel)
 {
 	struct sw43402_panel *ctx = to_sw43402(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->link };
+
+	/*
+	 * During system mem suspend while the display is still active (AOD /
+	 * STATE_DOZE_SUSPEND), keep the panel rails, reset and GRAM alive so
+	 * the command-mode OLED continues self-refreshing while DPU/DSI/SoC
+	 * sleep. Normal display-off (PowerMode::kOff) happens outside system
+	 * suspend and still performs the full ELVSS shutdown sequence below.
+	 */
+	if (ctx->in_system_suspend) {
+		ctx->self_refresh = true;
+		return 0;
+	}
 
 	/*
 	 * LG OLED ELVSS shutdown-prep sequence, byte-faithful to the
@@ -464,11 +522,17 @@ static int sw43402_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
+	ctx->pm_nb.notifier_call = sw43402_pm_notifier;
+	ret = register_pm_notifier(&ctx->pm_nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to register PM notifier\n");
+
 	drm_panel_add(&ctx->base);
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
 		drm_panel_remove(&ctx->base);
+		unregister_pm_notifier(&ctx->pm_nb);
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
 
@@ -485,6 +549,7 @@ static void sw43402_remove(struct mipi_dsi_device *dsi)
 		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
 
 	drm_panel_remove(&ctx->base);
+	unregister_pm_notifier(&ctx->pm_nb);
 }
 
 static const struct of_device_id sw43402_of_match[] = {
