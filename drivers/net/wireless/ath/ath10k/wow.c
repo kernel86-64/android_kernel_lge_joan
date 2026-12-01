@@ -15,7 +15,8 @@
 #include "wmi-ops.h"
 
 static const struct wiphy_wowlan_support ath10k_wowlan_support = {
-	.flags = WIPHY_WOWLAN_DISCONNECT |
+	.flags = WIPHY_WOWLAN_ANY |
+		 WIPHY_WOWLAN_DISCONNECT |
 		 WIPHY_WOWLAN_MAGIC_PKT,
 	.pattern_min_len = WOW_MIN_PATTERN_SIZE,
 	.pattern_max_len = WOW_MAX_PATTERN_SIZE,
@@ -287,6 +288,18 @@ static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
 		__set_bit(WOW_RA_MATCH_EVENT, &wow_mask);
 		break;
 	case WMI_VDEV_TYPE_STA:
+		if (wowlan->any) {
+			__set_bit(WOW_DEAUTH_RECVD_EVENT, &wow_mask);
+			__set_bit(WOW_DISASSOC_RECVD_EVENT, &wow_mask);
+			__set_bit(WOW_BMISS_EVENT, &wow_mask);
+			__set_bit(WOW_CSA_IE_EVENT, &wow_mask);
+			__set_bit(WOW_GTK_ERR_EVENT, &wow_mask);
+			__set_bit(WOW_FOURWAY_HSHAKE_EVENT, &wow_mask);
+			__set_bit(WOW_EAPOL_RECVD_EVENT, &wow_mask);
+			__set_bit(WOW_HTT_EVENT, &wow_mask);
+			__set_bit(WOW_RA_MATCH_EVENT, &wow_mask);
+		}
+
 		if (wowlan->disconnect) {
 			__set_bit(WOW_DEAUTH_RECVD_EVENT, &wow_mask);
 			__set_bit(WOW_DISASSOC_RECVD_EVENT, &wow_mask);
