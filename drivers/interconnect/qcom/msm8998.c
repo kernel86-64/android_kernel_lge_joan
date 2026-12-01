@@ -26,11 +26,79 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
 
 #include <dt-bindings/interconnect/qcom,msm8998.h>
 
 #include "icc-rpm.h"
 #include "msm8998.h"
+
+/*
+ * Diagnostic only. Zero keeps the production 1555 MHz ceiling. A nonzero
+ * packed value is an explicit active/sleep RPM clock request pair in kHz;
+ * neither half is a measurement of the physical DRAM clock.
+ */
+static u64 bimc_test_rates;
+
+static bool msm8998_bimc_test_rate_valid(u32 rate)
+{
+	return rate == 1555000 || rate == 1804000;
+}
+
+static int msm8998_bimc_test_rates_set(const char *val,
+				    const struct kernel_param *kp)
+{
+	char *buf, *cursor, *active_str, *sleep_str;
+	u32 active, sleep;
+	int ret = -EINVAL;
+
+	buf = kstrdup(val, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	cursor = buf;
+	active_str = strsep(&cursor, ",");
+	sleep_str = strsep(&cursor, ",");
+	if (!sleep_str || cursor)
+		goto out;
+	if (kstrtou32(active_str, 10, &active) ||
+	    kstrtou32(sleep_str, 10, &sleep))
+		goto out;
+	if ((active || sleep) &&
+	    (!msm8998_bimc_test_rate_valid(active) ||
+	     !msm8998_bimc_test_rate_valid(sleep)))
+		goto out;
+
+	if (sleep > active)
+		goto out;
+
+	/* Publish the pair together; qcom_icc_set samples it under icc_lock. */
+	WRITE_ONCE(*(u64 *)kp->arg, ((u64)active << 32) | sleep);
+	pr_notice("MSM8998 BIMC test configured active=%u sleep=%u kHz; next ICC transaction applies it\n",
+		  active, sleep);
+	ret = 0;
+out:
+	kfree(buf);
+	return ret;
+}
+
+static int msm8998_bimc_test_rates_get(char *buffer,
+				    const struct kernel_param *kp)
+{
+	u64 rates = READ_ONCE(*(u64 *)kp->arg);
+
+	return scnprintf(buffer, 64, "%u,%u\n",
+			 upper_32_bits(rates), lower_32_bits(rates));
+}
+
+static const struct kernel_param_ops msm8998_bimc_test_rates_ops = {
+	.set = msm8998_bimc_test_rates_set,
+	.get = msm8998_bimc_test_rates_get,
+};
+module_param_cb(bimc_test_rates, &msm8998_bimc_test_rates_ops,
+		&bimc_test_rates, 0600);
+MODULE_PARM_DESC(bimc_test_rates,
+		"Diagnostic active,sleep kHz: 0,0 restores cap; otherwise each must be 1555000 or 1804000");
 
 static const u16 mas_gnoc_bimc_links[] = {
 	MSM8998_SLV_EBI,
@@ -1764,6 +1832,7 @@ static const struct qcom_icc_desc msm8998_bimc = {
 	 * initial vote held until sync_state().
 	 */
 	.bus_clk_max_rate = 1555000,
+	.bus_clk_test_rates = &bimc_test_rates,
 	.type = QCOM_ICC_BIMC,
 	.nodes = bimc_nodes,
 	.num_nodes = ARRAY_SIZE(bimc_nodes),

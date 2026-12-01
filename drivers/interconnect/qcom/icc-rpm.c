@@ -359,7 +359,7 @@ static int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 	u64 agg_clk_rate[QCOM_SMD_RPM_STATE_NUM] = { 0 };
 	struct icc_provider *provider;
 	struct qcom_icc_provider *qp;
-	u64 active_rate, sleep_rate;
+	u64 active_rate, sleep_rate, test_rates = 0;
 	int ret;
 
 	src_qn = src->data;
@@ -408,6 +408,19 @@ static int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 	if (qp->bus_clk_max_rate) {
 		active_rate = min_t(u64, active_rate, qp->bus_clk_max_rate);
 		sleep_rate = min_t(u64, sleep_rate, qp->bus_clk_max_rate);
+	}
+
+	/* Optional platform diagnostic, still serialized by the ICC core. */
+	if (qp->bus_clk_test_rates)
+		test_rates = READ_ONCE(*qp->bus_clk_test_rates);
+	if (test_rates) {
+		active_rate = upper_32_bits(test_rates);
+		sleep_rate = lower_32_bits(test_rates);
+		if (active_rate != qp->bus_clk_rate[QCOM_SMD_RPM_ACTIVE_STATE] ||
+		    sleep_rate != qp->bus_clk_rate[QCOM_SMD_RPM_SLEEP_STATE])
+			dev_notice(provider->dev,
+				   "BIMC test request active=%llu sleep=%llu kHz (RPM votes, not measured clocks)\n",
+				   active_rate, sleep_rate);
 	}
 
 	if (active_rate != qp->bus_clk_rate[QCOM_SMD_RPM_ACTIVE_STATE]) {
@@ -499,6 +512,7 @@ int qnoc_probe(struct platform_device *pdev)
 
 	qp->num_intf_clks = cd_num;
 	qp->bus_clk_max_rate = desc->bus_clk_max_rate;
+	qp->bus_clk_test_rates = desc->bus_clk_test_rates;
 
 	if (desc->bus_clk_desc) {
 		qp->bus_clk_desc = devm_kzalloc(dev, sizeof(*qp->bus_clk_desc),

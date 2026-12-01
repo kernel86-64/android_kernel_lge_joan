@@ -46,6 +46,7 @@ struct rpm_clk_resource {
  * @ab_coeff: a percentage-based coefficient for compensating the AB calculations
  * @ib_coeff: an inverse-percentage-based coefficient for compensating the IB calculations
  * @bus_clk_rate: bus clock rate in Hz
+ * @bus_clk_test_rates: optional packed active/sleep kHz diagnostic override
  * @bus_clk_desc: a pointer to a rpm_clk_resource description of bus clocks
  * @bus_clk: a pointer to a HLOS-owned bus clock
  * @keep_alive: whether to always keep a minimum vote on the bus clocks
@@ -62,6 +63,7 @@ struct qcom_icc_provider {
 	u16 ib_coeff;
 	u32 bus_clk_rate[QCOM_SMD_RPM_STATE_NUM];
 	u32 bus_clk_max_rate;
+	const u64 *bus_clk_test_rates;
 	const struct rpm_clk_resource *bus_clk_desc;
 	struct clk *bus_clk;
 	bool keep_alive;
@@ -144,6 +146,8 @@ struct qcom_icc_desc {
 	 * initial vote held until sync_state().
 	 */
 	u32 bus_clk_max_rate;
+	/* Zero preserves the normal ceiling; nonzero explicitly overrides it. */
+	const u64 *bus_clk_test_rates;
 	const struct regmap_config *regmap_cfg;
 	unsigned int qos_offset;
 	u16 ab_coeff;
