@@ -69,10 +69,34 @@ RPM. A reboot restores the default configuration, but reboot/shutdown itself
 may involve clock transitions. A successful request trace alone must never
 be labeled a successful DDR stability or memory-integrity test.
 
-Validation so far
------------------
+Validation on 2026-12-01
+------------------------
 
-Only compiler syntax checks of msm8998.c and icc-rpm.c with the existing
-AArch64 kernel command-line flags have passed. No object, module, kernel or
-boot image was built for these changes. The test parameter has not yet been
-run on the phone, and 1804 MHz has not been enabled by this work.
+Image.gz and the joan DTB compiled successfully with two build jobs, without
+running Soong or building Android images. Diagnostic boot #44-k64 preserves
+the installed modules' internal release 7.3.0+; k64 is in the build version.
+The ordinary joan defconfig still uses -k64 for full builds with matching
+rebuilt modules. The existing boot header, cmdline and ramdisk were preserved,
+and full boot-partition readback was verified. Default 0,0 and rejection of
+four invalid request pairs were verified on the phone.
+
+Both a short paired-request cycle and a cycle with about 60 seconds of RAM
+write traffic completed at 1804000/1804000 and returned to 1555000/1555000.
+A separate test-only DTB disabled the already unbound Venus device; all seven
+ICC providers then synchronized and initial INT_MAX votes disappeared. The
+production DTS was not modified.
+
+With graphics stopped to isolate GPU faults, a further 60-second high-request
+hold returned to normal dynamic requests successfully. A 128-MiB known pattern
+was then copied and checked with SHA-256 44 times at the high request, without
+mismatches (256-MiB RAM working set, not a test of all physical RAM). All matched
+BIMC requests in these captured cases returned zero. Dynamic requests reached
+312500 kHz after returning to normal; these are requests, not measured clocks.
+
+GPU hangs followed by a NULL-PC Oops occurred with graphics running, including
+before any high request was enabled. A graphics-enabled dynamic test also
+failed during its high hold, before its downshift. These failures must not
+be labeled a demonstrated DDR downshift failure. Full-system stability at
+1804 MHz, physical clock measurement and active/sleep asymmetry testing remain
+open. The production 1555-MHz ceiling has not been removed and no DDR fix is
+claimed. See the device tree's tools/ddr/kernel-results-20261201.json.
