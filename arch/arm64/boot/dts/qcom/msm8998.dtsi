@@ -598,11 +598,10 @@
 	 */
 	/*
 	 * opp-peak-kBps: DDR floors the CPUs vote while running at a frequency,
-	 * after the vendor kernel's memlat and mincpubw tables. The vendor kernel
-	 * held DDR at its 1804 MHz top step with the big cluster at 2457.6 MHz;
-	 * here a sustained 1804 MHz vote wedges the SoC, as from the BWMON, so
-	 * the floor stops at 1555 MHz. Without the floors only the BWMON raised
-	 * DDR, too late for bursty work.
+	 * after the vendor kernel's memlat and mincpubw tables. The top big
+	 * cluster corner (2361.6 / 2457.6 MHz boost) votes the 1804 MHz DDR
+	 * step; lower high corners hold 1555 MHz. Without the floors only the
+	 * BWMON raised DDR, too late for bursty work.
 	 * Two steps only: schedutil switches the big cluster hundreds of times a
 	 * second, and an unchanged floor costs no RPM request.
 	 */
@@ -960,7 +959,7 @@
 		/* Speed bins 2 and 3 */
 		opp-2361600000 {
 			opp-hz = /bits/ 64 <2361600000>;
-			opp-peak-kBps = <11863000>;
+			opp-peak-kBps = <14432000>;
 			opp-supported-hw = <0xc>;
 			opp-microwatt = <1683000>;
 			required-opps = <&cprh_opp30>;
@@ -2852,25 +2851,24 @@
 			/*
 			 * DDR bandwidth follows the GPU clock, from the vendor
 			 * kernel's grp3d bus table (msm8998-v2 gpu-pwrlevels,
-			 * qcom,bus-freq). The vendor's 1804 MHz step for 670 and
-			 * 710 MHz is held at 1555 MHz: 1804 MHz is not stable
-			 * here yet. A suspended GPU parks on the 27 MHz slumber
-			 * OPP, which votes no DDR bandwidth.
+			 * qcom,bus-freq), including the 1804 MHz top step for
+			 * 670 and 710 MHz. A suspended GPU parks on the 27 MHz
+			 * slumber OPP, which votes no DDR bandwidth.
 			 */
 			gpu_opp_table: opp-table {
 				compatible = "operating-points-v2";
 				opp-710000097 {
 					opp-hz = /bits/ 64 <710000097>;
-					/* gfx-mem: DDR 1804 MHz on stock, capped at 1555; gfx-l3: none */
-					opp-peak-kBps = <12440000 0>;
+					/* gfx-mem: DDR 1804 MHz; gfx-l3: none */
+					opp-peak-kBps = <14432000 0>;
 					required-opps = <&rpmpd_opp_turbo>;
 					opp-supported-hw = <0xff>;
 				};
 
 				opp-670000048 {
 					opp-hz = /bits/ 64 <670000048>;
-					/* gfx-mem: DDR 1804 MHz on stock, capped at 1555; gfx-l3: none */
-					opp-peak-kBps = <12440000 0>;
+					/* gfx-mem: DDR 1804 MHz; gfx-l3: none */
+					opp-peak-kBps = <14432000 0>;
 					required-opps = <&rpmpd_opp_turbo>;
 					opp-supported-hw = <0xff>;
 				};
