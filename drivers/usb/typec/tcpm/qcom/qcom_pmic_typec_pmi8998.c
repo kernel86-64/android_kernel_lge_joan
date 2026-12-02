@@ -500,15 +500,23 @@ static int pmi8998_set_current_limit(struct tcpc_dev *tcpc, u32 max_ma, u32 mv)
 {
 	struct pmic_typec_pmi8998 *port = tcpc_to_pmi8998(tcpc);
 	u32 capped_ma = min(max_ma, (u32)USBIN_PD_MAX_MA);
-	u32 allow = mv > 5500 ? USBIN_ADAPTER_ALLOW_5V_TO_9V :
-				USBIN_ADAPTER_ALLOW_5V_TO_9V;
 	int ret;
+
+	/*
+	 * max_ma == 0 means no active PD contract (detach or legacy BC1.2/QC
+	 * source): release ICL override so PMI8998 APSD / qcom_smbx governs
+	 * the input current limit normally.
+	 */
+	if (max_ma == 0)
+		return pmi8998_update(port, USBIN_CMD_APSD_REG,
+				      USBIN_ICL_OVERRIDE_BIT, 0);
 
 	if (mv > 0 && capped_ma * mv > USBIN_PD_MAX_MW * 1000U)
 		capped_ma = (USBIN_PD_MAX_MW * 1000U) / mv;
 
 	ret = pmi8998_update(port, USBIN_ADAPTER_ALLOW_CFG_REG,
-			     USBIN_ADAPTER_ALLOW_MASK, allow);
+			     USBIN_ADAPTER_ALLOW_MASK,
+			     USBIN_ADAPTER_ALLOW_5V_TO_9V);
 	if (ret)
 		return ret;
 
