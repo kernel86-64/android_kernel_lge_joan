@@ -775,9 +775,14 @@ static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
 	u32 val, even_cfg, odd_cfg;
 
 	if (pattern >= 0) {
-		/* Bayer uses a two-pixel period and Q10 unity channel gains. */
-		writel_relaxed(1, vfe->base + VFE_0_DEMUX_CFG);
-		val = 1024 | (1024 << 16);
+		/*
+		 * Bayer uses a two-pixel period, subtracts IMX351 RAW10
+		 * optical black level (64 << 4 = 1024 in 14-bit pipeline) via
+		 * blk_in before DEMOSAIC/WB/CCM, and rescales the remaining
+		 * range (16384 / 15360 = 1092 in Q10) back to full scale.
+		 */
+		writel_relaxed(1 | (1024 << 20), vfe->base + VFE_0_DEMUX_CFG);
+		val = 1092 | (1092 << 16);
 		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
 		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
 		even_cfg = bayer_even[pattern];
