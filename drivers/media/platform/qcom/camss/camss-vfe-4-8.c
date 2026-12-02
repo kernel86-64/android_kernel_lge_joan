@@ -777,12 +777,14 @@ static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
 	if (pattern >= 0) {
 		/*
 		 * Bayer uses a two-pixel period, subtracts IMX351 RAW10
-		 * optical black level (64 << 4 = 1024 in 14-bit pipeline) via
-		 * blk_in before DEMOSAIC/WB/CCM, and rescales the remaining
-		 * range (16384 / 15360 = 1092 in Q10) back to full scale.
+		 * optical black level + 3 LSB dark-current pedestal (67 << 4 =
+		 * 1072 in 14-bit pipeline) via blk_in before DEMOSAIC/WB/CCM
+		 * so high-gain dark scenes stay true black instead of lifting
+		 * to grey through the steep low-end gamma slope, and rescales
+		 * the remaining range (16384 / 15312 = 1096 in Q10).
 		 */
-		writel_relaxed(1 | (1024 << 20), vfe->base + VFE_0_DEMUX_CFG);
-		val = 1092 | (1092 << 16);
+		writel_relaxed(1 | (1072 << 20), vfe->base + VFE_0_DEMUX_CFG);
+		val = 1096 | (1096 << 16);
 		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
 		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
 		even_cfg = bayer_even[pattern];
