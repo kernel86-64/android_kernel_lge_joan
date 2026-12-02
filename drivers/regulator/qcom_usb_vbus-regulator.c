@@ -13,12 +13,19 @@
 #include <linux/regulator/of_regulator.h>
 #include <linux/regmap.h>
 
+#define OTG_STATUS			0x09
+#define OTG_STATE_MASK			GENMASK(2, 0)
+#define OTG_STATE_ENABLED		0x2
 #define CMD_OTG				0x40
 #define OTG_EN				BIT(0)
 #define OTG_CURRENT_LIMIT_CFG		0x52
 #define OTG_CURRENT_LIMIT_MASK		GENMASK(2, 0)
 #define OTG_CFG				0x53
 #define OTG_EN_SRC_CFG			BIT(1)
+#define OTG_ENG_OTG_CFG			0xc0
+#define ENG_BUCKBOOST_HALT1_8_MODE	BIT(0)
+#define SEC_ACCESS			0xd0
+#define SEC_ACCESS_UNLOCK		0xa5
 
 #define PM4125_VBOOST_EN		0x50
 #define PM4125_VBOOST_SEL		0x52
@@ -45,6 +52,10 @@ static const unsigned int curr_table[] = {
 	500000, 1000000, 1500000, 2000000, 2500000, 3000000,
 };
 
+static const unsigned int pmi8998_curr_table[] = {
+	250000, 500000, 750000, 1000000, 1250000, 1500000, 1750000, 2000000,
+};
+
 static const unsigned int pm4125_vboost_table[] = {
 	4250000, 4500000, 4750000, 5000000,
 };
@@ -66,6 +77,91 @@ static const struct qcom_usb_vbus_reg_data pm8150b_data = {
 	.curr_table = curr_table,
 	.n_current_limits = ARRAY_SIZE(curr_table),
 	.ops = &qcom_usb_vbus_reg_ops,
+};
+
+/*
+ * Qualcomm's charger driver sets ENG_BUCKBOOST_HALT1_8_MODE for as long as
+ * the PMI8998 boost runs and clears it again once the boost is off.  The
+ * register is in the peripheral's secure range, so unlock it first.
+ */
+static int pmi8998_vbus_halt1_8(struct regulator_dev *rdev, bool halt)
+{
+	unsigned int base = rdev->desc->enable_reg - CMD_OTG;
+	int ret;
+
+	ret = regmap_write(rdev->regmap, base + SEC_ACCESS, SEC_ACCESS_UNLOCK);
+	if (ret)
+		return ret;
+
+	return regmap_write_bits(rdev->regmap, base + OTG_ENG_OTG_CFG,
+				 ENG_BUCKBOOST_HALT1_8_MODE,
+				 halt ? ENG_BUCKBOOST_HALT1_8_MODE : 0);
+}
+
+/*
+ * On PMI8998 OTG_EN only requests the boost; OTG_STATUS says when it is
+ * actually running.  Wait for that before returning, so the Type-C port
+ * does not carry on while VBUS is still rising, and take the request back
+ * if the boost never starts.
+ */
+static int pmi8998_vbus_enable(struct regulator_dev *rdev)
+{
+	unsigned int base = rdev->desc->enable_reg - CMD_OTG;
+	unsigned int val;
+	int ret;
+
+	ret = pmi8998_vbus_halt1_8(rdev, true);
+	if (ret)
+		return ret;
+
+	ret = regulator_enable_regmap(rdev);
+	if (ret)
+		goto err_halt;
+
+	ret = regmap_read_poll_timeout(rdev->regmap, base + OTG_STATUS, val,
+				       (val & OTG_STATE_MASK) == OTG_STATE_ENABLED,
+				       1000, 250000);
+	if (ret) {
+		dev_err(rdev->dev.parent, "OTG boost did not start: %d\n", ret);
+		regulator_disable_regmap(rdev);
+		goto err_halt;
+	}
+
+	return 0;
+
+err_halt:
+	pmi8998_vbus_halt1_8(rdev, false);
+	return ret;
+}
+
+static int pmi8998_vbus_disable(struct regulator_dev *rdev)
+{
+	int ret;
+
+	ret = regulator_disable_regmap(rdev);
+	if (ret)
+		return ret;
+
+	return pmi8998_vbus_halt1_8(rdev, false);
+}
+
+static const struct regulator_ops pmi8998_vbus_ops = {
+	.enable = pmi8998_vbus_enable,
+	.disable = pmi8998_vbus_disable,
+	.is_enabled = regulator_is_enabled_regmap,
+	.get_current_limit = regulator_get_current_limit_regmap,
+	.set_current_limit = regulator_set_current_limit_regmap,
+};
+
+static const struct qcom_usb_vbus_reg_data pmi8998_data = {
+	.cmd_otg = CMD_OTG,
+	.otg_cfg = OTG_CFG,
+	.otg_en_src_cfg = OTG_EN_SRC_CFG,
+	.csel_reg = OTG_CURRENT_LIMIT_CFG,
+	.csel_mask = OTG_CURRENT_LIMIT_MASK,
+	.curr_table = pmi8998_curr_table,
+	.n_current_limits = ARRAY_SIZE(pmi8998_curr_table),
+	.ops = &pmi8998_vbus_ops,
 };
 
 static const struct regulator_ops qcom_usb_vbus_pm4125_reg_ops = {
@@ -166,6 +262,7 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 static const struct of_device_id qcom_usb_vbus_regulator_match[] = {
 	{ .compatible = "qcom,pm8150b-vbus-reg", .data = &pm8150b_data },
 	{ .compatible = "qcom,pm4125-vbus-reg",  .data = &pm4125_data },
+	{ .compatible = "qcom,pmi8998-vbus-reg", .data = &pmi8998_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, qcom_usb_vbus_regulator_match);
