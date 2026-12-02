@@ -625,8 +625,9 @@
 		sink-pdos = <PDO_FIXED(5000, 3000,
 				       PDO_FIXED_DUAL_ROLE |
 				       PDO_FIXED_USB_COMM |
-				       PDO_FIXED_DATA_SWAP)>;
-		op-sink-microwatt = <15000000>;
+				       PDO_FIXED_DATA_SWAP)
+			     PDO_FIXED(9000, 2000, 0)>;
+		op-sink-microwatt = <18000000>;
 
 		/*
 		 * DFP_D, DP signalling, receptacle, pins C/D/E. The PHY
@@ -690,7 +691,7 @@
 };
 
 &pmi8998_charger {
-	qcom,usb-icl-ua = <1800000>;
+	qcom,usb-icl-ua = <2000000>;
 	qcom,fcc-max-ua = <3300000>;
 	/* LG CHG_MONITOR steps, see the skin-thermal charge trips */
 	qcom,fcc-thermal-limits-ua = <2600000 1500000 800000 600000>;

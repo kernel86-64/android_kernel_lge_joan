@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -60,6 +61,9 @@
 #define CHARGING_ENABLE_CMD_BIT				BIT(0)
 
 #define CHGR_CFG2					0x51
+#define CHGR_FCC_CFG					0x61
+#define CHGR_FCC_STEP_UA				25000
+#define CHGR_FCC_MAX_UA					4500000
 #define CHG_EN_SRC_BIT					BIT(7)
 #define CHG_EN_POLARITY_BIT				BIT(6)
 #define PRETOFAST_TRANSITION_CFG_BIT			BIT(5)
@@ -220,6 +224,10 @@
 #define EN_TRYSINK_MODE_BIT				BIT(2)
 #define EN_LEGACY_CABLE_DETECTION_BIT			BIT(1)
 #define ALLOW_PD_DRING_UFP_TCCDB_BIT			BIT(0)
+
+#define USBIN_ADAPTER_ALLOW_CFG				0x360
+#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
+#define USBIN_ADAPTER_ALLOW_5V_TO_9V			0x8
 
 #define USBIN_OPTIONS_1_CFG				0x362
 #define CABLE_R_SEL_BIT					BIT(7)
@@ -396,6 +404,11 @@ struct smb_chip {
 	struct regmap *regmap;
 	struct power_supply_battery_info *batt_info;
 	u8 initial_charge_enable;
+	u32 usb_icl_ua;
+	u32 fcc_max_ua;
+	u32 *fcc_limits_ua;
+	unsigned int num_fcc_limits;
+	unsigned long fcc_state;
 
 	struct delayed_work status_change_work;
 	int cable_irq;
@@ -471,7 +484,8 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 
 	if (stat & CDP_CHARGER_BIT)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
-	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
+	else if (stat & (QC_3P0_BIT | QC_2P0_BIT | DCP_CHARGER_BIT |
+			 OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
 	else /* SDP_CHARGER_BIT (or others) */
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
@@ -600,7 +614,14 @@ static void smb_status_change_work(struct work_struct *work)
 		break;
 	}
 
-	smb_set_current_limit(chip, current_ua);
+	/* DT override applies to charging sources only, never SDP (PC port) */
+	if (chip->usb_icl_ua && charger_type != POWER_SUPPLY_USB_TYPE_SDP)
+		current_ua = chip->usb_icl_ua;
+
+	/* Do not stomp an active USB-PD negotiated ICL override */
+	if (regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &charger_type) ||
+	    !(charger_type & ICL_OVERRIDE_LATCH_BIT))
+		smb_set_current_limit(chip, current_ua);
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -819,7 +840,16 @@ static const struct smb_init_register smb_init_seq[] = {
 	  .mask = SOC_LT_CHG_RECHARGE_THRESH_SEL_BIT |
 		  VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT,
 	  .val = VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT },
-	{ .addr = USBIN_OPTIONS_1_CFG, .mask = HVDCP_EN_BIT, .val = 0 },
+	/* Allow 5V..9V adapters (USB-PD 5V/9V and QC 2.0/3.0 up to 9V). */
+	{ .addr = USBIN_ADAPTER_ALLOW_CFG,
+	  .mask = USBIN_ADAPTER_ALLOW_MASK,
+	  .val = USBIN_ADAPTER_ALLOW_5V_TO_9V },
+	/* Enable autonomous HVDCP (QC 2.0/3.0) capped at 9V. */
+	{ .addr = USBIN_OPTIONS_1_CFG,
+	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+		  HVDCP_EN_BIT | VADP_INCREMENT_VOLTAGE_LIMIT_BIT,
+	  .val = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+		 HVDCP_EN_BIT },
 	/*
 	 * Match downstream defaults
 	 * CHG_EN_SRC_BIT - charger enable is controlled by software
@@ -897,11 +927,35 @@ static const struct smb_init_register smb_init_seq[] = {
 	  .val = 1000000 / CURRENT_SCALE_FACTOR },
 };
 
+/*
+ * The Type-C port shares the USBIN peripheral with the charger.  When it is
+ * described and enabled, its driver runs the port state machine, and the
+ * power role and VCONN controls in TYPE_C_INTRPT_ENB_SOFTWARE_CTRL are its to
+ * program; writing the charger's defaults there would race it.
+ */
+static bool smb_typec_port_managed(struct smb_chip *chip)
+{
+	struct device_node *np;
+	bool managed;
+
+	np = of_get_compatible_child(chip->dev->parent->of_node,
+				     "qcom,pmi8998-typec");
+	managed = np && of_device_is_available(np);
+	of_node_put(np);
+
+	return managed;
+}
+
 static int smb_init_hw(struct smb_chip *chip)
 {
+	bool typec_managed = smb_typec_port_managed(chip);
 	int rc, i;
 
 	for (i = 0; i < ARRAY_SIZE(smb_init_seq); i++) {
+		if (typec_managed &&
+		    smb_init_seq[i].addr == TYPE_C_INTRPT_ENB_SOFTWARE_CTRL)
+			continue;
+
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
 			smb_init_seq[i].val, smb_init_seq[i].addr);
 		rc = regmap_update_bits(chip->regmap,
@@ -947,6 +1001,90 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 
 	if (irq)
 		*irq = irqnum;
+
+	return 0;
+}
+
+/*
+ * Thermal mitigation of the battery charge current.  Cooling state 0 is the
+ * full fast-charge current (qcom,fcc-max-ua); state N applies the Nth entry
+ * of qcom,fcc-thermal-limits-ua.
+ */
+static int smb_fcc_cdev_get_max_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	struct smb_chip *chip = cdev->devdata;
+
+	*state = chip->num_fcc_limits;
+	return 0;
+}
+
+static int smb_fcc_cdev_get_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	struct smb_chip *chip = cdev->devdata;
+
+	*state = chip->fcc_state;
+	return 0;
+}
+
+static int smb_fcc_cdev_set_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long state)
+{
+	struct smb_chip *chip = cdev->devdata;
+	u32 fcc_ua = chip->fcc_max_ua;
+	int rc;
+
+	if (state > chip->num_fcc_limits)
+		return -EINVAL;
+
+	if (state)
+		fcc_ua = min(fcc_ua, chip->fcc_limits_ua[state - 1]);
+
+	rc = regmap_write(chip->regmap, chip->base + CHGR_FCC_CFG,
+			  fcc_ua / CHGR_FCC_STEP_UA);
+	if (rc < 0)
+		return rc;
+
+	chip->fcc_state = state;
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops smb_fcc_cdev_ops = {
+	.get_max_state = smb_fcc_cdev_get_max_state,
+	.get_cur_state = smb_fcc_cdev_get_cur_state,
+	.set_cur_state = smb_fcc_cdev_set_cur_state,
+};
+
+static int smb_register_fcc_cooling(struct smb_chip *chip)
+{
+	struct thermal_cooling_device *cdev;
+	int n;
+
+	n = device_property_count_u32(chip->dev, "qcom,fcc-thermal-limits-ua");
+	if (n <= 0)
+		return 0;
+
+	if (!chip->fcc_max_ua)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "qcom,fcc-thermal-limits-ua needs qcom,fcc-max-ua\n");
+
+	chip->fcc_limits_ua = devm_kcalloc(chip->dev, n,
+					   sizeof(*chip->fcc_limits_ua),
+					   GFP_KERNEL);
+	if (!chip->fcc_limits_ua)
+		return -ENOMEM;
+
+	device_property_read_u32_array(chip->dev, "qcom,fcc-thermal-limits-ua",
+				       chip->fcc_limits_ua, n);
+	chip->num_fcc_limits = n;
+
+	cdev = devm_thermal_of_cooling_device_register(chip->dev, 0,
+						       "pmi8998-charger-fcc",
+						       chip, &smb_fcc_cdev_ops);
+	if (IS_ERR(cdev))
+		return dev_err_probe(chip->dev, PTR_ERR(cdev),
+				     "Couldn't register FCC cooling device\n");
 
 	return 0;
 }
@@ -1064,6 +1202,23 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
 
 skip_float_voltage:
+	device_property_read_u32(chip->dev, "qcom,usb-icl-ua", &chip->usb_icl_ua);
+
+	rc = device_property_read_u32(chip->dev, "qcom,fcc-max-ua",
+				      &chip->fcc_max_ua);
+	if (!rc && chip->fcc_max_ua) {
+		chip->fcc_max_ua = min(chip->fcc_max_ua, (u32)CHGR_FCC_MAX_UA);
+		rc = regmap_write(chip->regmap, chip->base + CHGR_FCC_CFG,
+				  chip->fcc_max_ua / CHGR_FCC_STEP_UA);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set fast charge current\n");
+	}
+
+	rc = smb_register_fcc_cooling(chip);
+	if (rc)
+		return rc;
+
 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
 	if (rc < 0)
 		return rc;
