@@ -406,11 +406,13 @@ struct smb_chip {
 	u8 initial_charge_enable;
 	u32 usb_icl_ua;
 	u32 fcc_max_ua;
+	u32 applied_fcc_ua;
 	u32 *fcc_limits_ua;
 	unsigned int num_fcc_limits;
 	unsigned long fcc_state;
 
 	struct delayed_work status_change_work;
+	struct delayed_work step_chg_work;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -622,6 +624,7 @@ static void smb_status_change_work(struct work_struct *work)
 	if (regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &charger_type) ||
 	    !(charger_type & ICL_OVERRIDE_LATCH_BIT))
 		smb_set_current_limit(chip, current_ua);
+	mod_delayed_work(system_wq, &chip->step_chg_work, 0);
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -1028,25 +1031,76 @@ static int smb_fcc_cdev_get_cur_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static int smb_fcc_cdev_set_cur_state(struct thermal_cooling_device *cdev,
-				      unsigned long state)
+static int smb_apply_fcc(struct smb_chip *chip)
 {
-	struct smb_chip *chip = cdev->devdata;
+	struct power_supply *batt_psy;
+	union power_supply_propval cap = { .intval = -1 };
 	u32 fcc_ua = chip->fcc_max_ua;
 	int rc;
 
-	if (state > chip->num_fcc_limits)
-		return -EINVAL;
+	if (!fcc_ua)
+		return 0;
 
-	if (state)
-		fcc_ua = min(fcc_ua, chip->fcc_limits_ua[state - 1]);
+	if (chip->fcc_state && chip->fcc_state <= chip->num_fcc_limits)
+		fcc_ua = min(fcc_ua, chip->fcc_limits_ua[chip->fcc_state - 1]);
+
+	/*
+	 * Step-charging: allow full fcc_max_ua (e.g. 3.3A) only in the
+	 * low-resistance 15..55% SoC window while cool (state 0); outside
+	 * that window, fall back to the first thermal step (stock 2.6A).
+	 */
+	if (!chip->fcc_state && chip->num_fcc_limits > 0) {
+		batt_psy = power_supply_get_by_name("qcom-battery");
+		if (batt_psy) {
+			rc = power_supply_get_property(batt_psy,
+						       POWER_SUPPLY_PROP_CAPACITY,
+						       &cap);
+			power_supply_put(batt_psy);
+			if (rc < 0)
+				cap.intval = -1;
+		}
+		if (cap.intval < 15 || cap.intval > 55)
+			fcc_ua = min(fcc_ua, chip->fcc_limits_ua[0]);
+	}
+
+	if (fcc_ua == chip->applied_fcc_ua)
+		return 0;
 
 	rc = regmap_write(chip->regmap, chip->base + CHGR_FCC_CFG,
 			  fcc_ua / CHGR_FCC_STEP_UA);
 	if (rc < 0)
 		return rc;
 
+	chip->applied_fcc_ua = fcc_ua;
+	return 0;
+}
+
+static void smb_step_chg_work(struct work_struct *work)
+{
+	struct smb_chip *chip =
+		container_of(work, struct smb_chip, step_chg_work.work);
+	int usb_online = 0;
+
+	smb_apply_fcc(chip);
+	if (!smb_get_prop_usb_online(chip, &usb_online) && usb_online)
+		schedule_delayed_work(&chip->step_chg_work,
+				      msecs_to_jiffies(30000));
+}
+
+static int smb_fcc_cdev_set_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long state)
+{
+	struct smb_chip *chip = cdev->devdata;
+	int rc;
+
+	if (state > chip->num_fcc_limits)
+		return -EINVAL;
+
 	chip->fcc_state = state;
+	rc = smb_apply_fcc(chip);
+	if (rc < 0)
+		return rc;
+
 	return 0;
 }
 
@@ -1173,6 +1227,12 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
 
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->step_chg_work,
+					  smb_step_chg_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init step charge work\n");
+
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX)) {
 		float_voltage_uv =
@@ -1206,18 +1266,17 @@ skip_float_voltage:
 
 	rc = device_property_read_u32(chip->dev, "qcom,fcc-max-ua",
 				      &chip->fcc_max_ua);
-	if (!rc && chip->fcc_max_ua) {
+	if (!rc && chip->fcc_max_ua)
 		chip->fcc_max_ua = min(chip->fcc_max_ua, (u32)CHGR_FCC_MAX_UA);
-		rc = regmap_write(chip->regmap, chip->base + CHGR_FCC_CFG,
-				  chip->fcc_max_ua / CHGR_FCC_STEP_UA);
-		if (rc < 0)
-			return dev_err_probe(chip->dev, rc,
-					     "Couldn't set fast charge current\n");
-	}
 
 	rc = smb_register_fcc_cooling(chip);
 	if (rc)
 		return rc;
+
+	rc = smb_apply_fcc(chip);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't set fast charge current\n");
 
 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
 	if (rc < 0)

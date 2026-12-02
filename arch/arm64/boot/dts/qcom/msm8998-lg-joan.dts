@@ -2577,7 +2577,7 @@
 		skin-thermal {
 			trips {
 				skin_chg_2600: trip-point9 {
-					temperature = <10000>;
+					temperature = <36000>;
 					hysteresis = <1000>;
 					type = "passive";
 				};
