@@ -70,4 +70,12 @@ source "drivers/nfc/st-nci/Kconfig"
 source "drivers/nfc/nxp-nci/Kconfig"
 source "drivers/nfc/s3fwrn5/Kconfig"
 source "drivers/nfc/st95hf/Kconfig"
+
+config NFC_PN5XX_ANDROID
+	tristate "NXP PN5xx Android character device"
+	depends on I2C && GPIOLIB
+	help
+	  The /dev/pn54x interface Android's NXP NFC HAL uses instead of the
+	  kernel NFC subsystem. Do not enable together with NFC_NXP_NCI_I2C
+	  for the same controller.
 endmenu
