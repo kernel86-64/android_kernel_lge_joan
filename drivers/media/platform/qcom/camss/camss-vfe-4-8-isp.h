@@ -169,29 +169,30 @@ static void vfe48_isp_setup_ccm(struct vfe_device *vfe)
 {
 	/*
 	 * LG US998 30b IMX351 D65/D50/outdoor color correction matrix
-	 * (libchromatix_imx351_preview offset 0x77e8), Q9 (coefQFactor=2,
-	 * unity=512), row-normalized to preserve neutral gray for AWB.
+	 * (libchromatix_imx351_preview offset 0x77e8), Q7 (coefQFactor=0,
+	 * unity=128, matching stock chromatix), row-normalized to preserve
+	 * neutral gray for AWB.
 	 * VFE48 color_correct46 channel order is (G, B, R):
 	 *   C0..C2 = GtoG, BtoG, RtoG
 	 *   C3..C5 = GtoB, BtoB, RtoB
 	 *   C6..C8 = GtoR, BtoR, RtoR
 	 */
-	static const s16 ccm_q9[9] = {
-		 675,  -78,  -85,
-		-460,  979,   -7,
-		-385,   17,  880,
+	static const s16 ccm_q7[9] = {
+		 169,  -20,  -21,
+		-115,  245,   -2,
+		 -96,    4,  220,
 	};
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(ccm_q9); i++)
-		writel_relaxed(vfe48_ccm_pair(ccm_q9[i]),
+	for (i = 0; i < ARRAY_SIZE(ccm_q7); i++)
+		writel_relaxed(vfe48_ccm_pair(ccm_q7[i]),
 			       vfe->base + VFE48_COLOR_CORRECT + i * 4);
 	/* Zero K0..K2 offsets for both stripes. */
 	writel_relaxed(0, vfe->base + VFE48_COLOR_CORRECT + 36);
 	writel_relaxed(0, vfe->base + VFE48_COLOR_CORRECT + 40);
 	writel_relaxed(0, vfe->base + VFE48_COLOR_CORRECT + 44);
-	/* Q9 (coefQFactor = 2) for left and right stripes. */
-	writel_relaxed(2 | (2 << 16), vfe->base + VFE48_COLOR_CORRECT + 48);
+	/* Q7 (coefQFactor = 0) for left and right stripes. */
+	writel_relaxed(0, vfe->base + VFE48_COLOR_CORRECT + 48);
 }
 
 static void vfe48_isp_set_wb(struct vfe_device *vfe, u16 red, u16 blue)
