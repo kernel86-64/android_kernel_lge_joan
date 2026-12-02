@@ -2653,3 +2653,15 @@
 		};
 	};
 };
+
+/* Relax passive thermal throttling to 85 C on CPU/GPU while keeping critical limits intact. */
+&cpu0_alert0 { temperature = <85000>; };
+&cpu1_alert0 { temperature = <85000>; };
+&cpu2_alert0 { temperature = <85000>; };
+&cpu3_alert0 { temperature = <85000>; };
+&cpu4_alert0 { temperature = <85000>; };
+&cpu5_alert0 { temperature = <85000>; };
+&cpu6_alert0 { temperature = <85000>; };
+&cpu7_alert0 { temperature = <85000>; };
+&gpu1_alert1 { temperature = <85000>; };
+&gpu2_alert1 { temperature = <85000>; };
