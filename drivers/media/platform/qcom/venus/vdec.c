@@ -4,8 +4,9 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/clk.h>
-#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -824,8 +825,15 @@ static int vdec_output_conf(struct venus_inst *inst)
 			return ret;
 	}
 
-	/* Force searching UBWC formats for bigger then HD resolutions */
-	if (width > 1920 && height > ALIGN(1080, 32))
+	/*
+	 * Force searching UBWC formats for bigger then HD resolutions. Not on
+	 * msm8998: in that split mode (UBWC DPB, linear OPB) VIDEO.VE.4.4
+	 * never raises the first sequence change event while CAPTURE buffers
+	 * are queued but no DPB is set yet, so streams above 1080p never start.
+	 * It decodes 1440p and 4K bit-exact into the linear OPB directly.
+	 */
+	if (width > 1920 && height > ALIGN(1080, 32) &&
+	    !of_device_is_compatible(core->dev->of_node, "qcom,msm8998-venus"))
 		ubwc = true;
 
 	/* For Venus v4/v6 UBWC format is mandatory */
@@ -1478,28 +1486,49 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	mutex_unlock(&inst->lock);
 }
 
+/*
+ * Clean the CPU caches of the bitstream in an imported buffer before the
+ * firmware reads it. vb2 syncs a dma-buf only when it first maps it, and
+ * keeps it mapped across QBUF/DQBUF. Codec2 fills its input buffers through
+ * cached ION (system heap) mappings and never syncs them: Qualcomm's msm_vidc
+ * cleaned input buffers itself on every QBUF, and AOSP relies on that.
+ * Without this, every reused input buffer hands the firmware stale
+ * bitstream: wrong pictures and DATACORRUPT flags from the first reuse on,
+ * with no fault anywhere.
+ *
+ * Clean only the payload. Codec2's input buffers are about 16 MiB, and
+ * cleaning the whole dma-buf on every QBUF kept a CPU core busy at 1440p,
+ * which made players drop frames. vb2 does not expose the attachment's
+ * scatterlist, so sync through the device address a page at a time: the
+ * IOMMU DMA ops resolve each page to its physical address.
+ */
+static void vdec_clean_bitstream(struct vb2_buffer *vb)
+{
+	struct device *dev = vb->vb2_queue->dev;
+	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	u32 end = min(vb2_get_plane_payload(vb, 0), vb2_plane_size(vb, 0));
+	u32 pos = vb->planes[0].data_offset;
+
+	while (pos < end) {
+		u32 len = min_t(u32, end - pos,
+				PAGE_SIZE - offset_in_page(addr + pos));
+
+		dma_sync_single_for_device(dev, addr + pos, len, DMA_TO_DEVICE);
+		pos += len;
+	}
+}
+
 static int vdec_buf_prepare(struct vb2_buffer *vb)
 {
-	struct dma_buf *dbuf = vb->planes[0].dbuf;
 	int ret;
 
 	ret = venus_helper_vb2_buf_prepare(vb);
 	if (ret)
 		return ret;
 
-	/*
-	 * Clean the CPU caches of an imported bitstream buffer before the
-	 * firmware reads it. vb2 syncs a dma-buf only when it first maps it,
-	 * and keeps it mapped across QBUF/DQBUF. Codec2 fills its input
-	 * buffers through cached ION (system heap) mappings and never syncs
-	 * them: Qualcomm's msm_vidc cleaned input buffers itself on every
-	 * QBUF, and AOSP relies on that. Without this, every reused input
-	 * buffer hands the firmware stale bitstream: wrong pictures and
-	 * DATACORRUPT flags from the first reuse on, with no fault anywhere.
-	 */
-	if (vb->memory == VB2_MEMORY_DMABUF && dbuf &&
+	if (vb->memory == VB2_MEMORY_DMABUF &&
 	    V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
-		dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
+		vdec_clean_bitstream(vb);
 
 	return 0;
 }
@@ -2021,4 +2050,3 @@ module_platform_driver(qcom_venus_dec_driver);
 
 MODULE_DESCRIPTION("Qualcomm Venus video decoder driver");
 MODULE_LICENSE("GPL v2");
-MODULE_IMPORT_NS("DMA_BUF");
