@@ -74,6 +74,10 @@ static int msm_restart_probe(struct platform_device *pdev)
 	if (IS_ERR(msm_ps_hold))
 		return PTR_ERR(msm_ps_hold);
 
+	/* The availability query below dereferences the SCM device */
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+
 	scm_owns_ps_hold = qcom_scm_deassert_ps_hold_available();
 	dev_info(&pdev->dev, "PS_HOLD deassert: %s\n",
 		 scm_owns_ps_hold ? "secure world" : "register write only");

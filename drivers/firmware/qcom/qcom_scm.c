@@ -3043,8 +3043,13 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	/*
 	 * Disable SDI if indicated by DT that it is enabled by default.
 	 */
-	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode)
-		qcom_scm_disable_sdi();
+	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode) {
+		int sdi = qcom_scm_disable_sdi();
+
+		/* SDI left on turns a reboot or watchdog bite into a debug hang */
+		if (sdi)
+			dev_warn(scm->dev, "failed to disable SDI: %d\n", sdi);
+	}
 
 	/*
 	 * Initialize the QSEECOM interface.
