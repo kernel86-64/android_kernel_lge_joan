@@ -33,42 +33,30 @@
 struct pn5xx_dev {
 	struct i2c_client *client;
 	struct miscdevice misc;
+	struct gpio_desc *irq;
 	struct gpio_desc *ven;
 	struct gpio_desc *fw;
 	struct mutex read_lock;
 	wait_queue_head_t read_wq;
-	bool irq_pending;
-	spinlock_t irq_lock;
 	u8 buf[PN5XX_MAX_BUF];
 };
 
 static irqreturn_t pn5xx_irq(int irq, void *data)
 {
 	struct pn5xx_dev *pn = data;
-	unsigned long flags;
 
-	spin_lock_irqsave(&pn->irq_lock, flags);
-	pn->irq_pending = true;
-	spin_unlock_irqrestore(&pn->irq_lock, flags);
-	wake_up(&pn->read_wq);
+	wake_up_interruptible(&pn->read_wq);
 	return IRQ_HANDLED;
 }
 
 static bool pn5xx_data_ready(struct pn5xx_dev *pn)
 {
-	unsigned long flags;
-	bool ready;
-
-	spin_lock_irqsave(&pn->irq_lock, flags);
-	ready = pn->irq_pending;
-	spin_unlock_irqrestore(&pn->irq_lock, flags);
-	return ready;
+	return gpiod_get_value_cansleep(pn->irq) > 0;
 }
 
 static ssize_t pn5xx_read(struct file *filp, char __user *ubuf, size_t count, loff_t *off)
 {
 	struct pn5xx_dev *pn = container_of(filp->private_data, struct pn5xx_dev, misc);
-	unsigned long flags;
 	int ret;
 
 	count = min_t(size_t, count, PN5XX_MAX_BUF);
@@ -83,9 +71,6 @@ static ssize_t pn5xx_read(struct file *filp, char __user *ubuf, size_t count, lo
 		if (ret)
 			goto out;
 	}
-	spin_lock_irqsave(&pn->irq_lock, flags);
-	pn->irq_pending = false;
-	spin_unlock_irqrestore(&pn->irq_lock, flags);
 
 	ret = i2c_master_recv(pn->client, pn->buf, count);
 	if (ret < 0)
@@ -190,9 +175,11 @@ static int pn5xx_probe(struct i2c_client *client)
 
 	pn->client = client;
 	mutex_init(&pn->read_lock);
-	spin_lock_init(&pn->irq_lock);
 	init_waitqueue_head(&pn->read_wq);
 
+	pn->irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
+	if (IS_ERR(pn->irq))
+		return dev_err_probe(dev, PTR_ERR(pn->irq), "no irq gpio\n");
 	pn->ven = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(pn->ven))
 		return dev_err_probe(dev, PTR_ERR(pn->ven), "no enable gpio\n");
