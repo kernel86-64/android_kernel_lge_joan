@@ -2042,9 +2042,33 @@ static __maybe_unused int vdec_runtime_resume(struct device *dev)
 	return ret;
 }
 
+/*
+ * msm8998: genpd powers the Venus domains off in the noirq phase of a system
+ * suspend whatever the core's runtime state, and that loses the firmware with
+ * any open session: a paused video was stuck after resume and Venus stayed in
+ * a runtime PM error until reboot. Refuse the system suspend while an instance
+ * is open; Android retries once the player has released its codec.
+ */
+static __maybe_unused int vdec_system_suspend(struct device *dev)
+{
+	struct venus_core *core = dev_get_drvdata(dev);
+	bool busy;
+
+	if (vdec_hold_core(core)) {
+		mutex_lock(&core->lock);
+		busy = !list_empty(&core->instances);
+		mutex_unlock(&core->lock);
+		if (busy) {
+			dev_info_ratelimited(dev, "instance open, refusing system suspend\n");
+			return -EBUSY;
+		}
+	}
+
+	return pm_runtime_force_suspend(dev);
+}
+
 static const struct dev_pm_ops vdec_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(vdec_system_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(vdec_runtime_suspend, vdec_runtime_resume, NULL)
 };
 

@@ -775,9 +775,10 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
  * open (runtime suspend once the last instance is closed), but collapsing
  * with a session open reset the SoC moments later. The decoder and encoder
  * hold a usage reference while an instance exists, which runtime PM honours
- * but pm_runtime_force_suspend() does not: leave the core powered across a
- * system suspend while any instance is open (pm_runtime_force_resume() then
- * has nothing to undo).
+ * but pm_runtime_force_suspend() does not. Leaving the core alone is not
+ * enough either: genpd powers the domains off in the noirq phase anyway. So
+ * refuse a system suspend while any instance is open (the decoder and encoder
+ * devices, suspended first, already do).
  */
 static __maybe_unused int venus_system_suspend(struct device *dev)
 {
@@ -789,7 +790,7 @@ static __maybe_unused int venus_system_suspend(struct device *dev)
 		busy = !list_empty(&core->instances);
 		mutex_unlock(&core->lock);
 		if (busy)
-			return 0;
+			return -EBUSY;
 	}
 
 	return pm_runtime_force_suspend(dev);
