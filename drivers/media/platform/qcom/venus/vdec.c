@@ -1839,6 +1839,18 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	return vb2_queue_init(dst_vq);
 }
 
+/*
+ * msm8998: keep the core out of power collapse while an instance is open.
+ * VIDEO.VE.4.4 comes back from a runtime power collapse fine when no session
+ * is open, but collapsing with an encoder session open (an idle screen
+ * recording) reset the SoC a moment later. Take a usage reference that does
+ * not power the core up; it only stops the core from suspending until close.
+ */
+static bool vdec_hold_core(struct venus_core *core)
+{
+	return of_device_is_compatible(core->dev->of_node, "qcom,msm8998-venus");
+}
+
 static int vdec_open(struct file *file)
 {
 	struct venus_core *core = video_drvdata(file);
@@ -1898,6 +1910,9 @@ static int vdec_open(struct file *file)
 	if (ret)
 		goto err_m2m_ctx_release;
 
+	if (vdec_hold_core(core))
+		pm_runtime_get_noresume(core->dev);
+
 	v4l2_fh_init(&inst->fh, core->vdev_dec);
 
 	inst->fh.ctrl_handler = &inst->ctrl_handler;
@@ -1924,6 +1939,8 @@ static int vdec_close(struct file *file)
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
+	if (vdec_hold_core(inst->core))
+		pm_runtime_put(inst->core->dev);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);
 

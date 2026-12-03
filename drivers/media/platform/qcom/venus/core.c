@@ -596,13 +596,6 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_of_depopulate;
 
-	/*
-	 * msm8998: the firmware does not survive any power collapse (see
-	 * venus_runtime_resume); keep the core powered while bound.
-	 */
-	if (IS_V3(core))
-		pm_runtime_forbid(dev);
-
 	ret = pm_runtime_put_sync(dev);
 	if (ret) {
 		pm_runtime_get_noresume(dev);
@@ -777,9 +770,33 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 	return hfi_core_resume(core, false);
 }
 
+/*
+ * msm8998: VIDEO.VE.4.4 comes back from a power collapse with no session
+ * open (runtime suspend once the last instance is closed), but collapsing
+ * with a session open reset the SoC moments later. The decoder and encoder
+ * hold a usage reference while an instance exists, which runtime PM honours
+ * but pm_runtime_force_suspend() does not: leave the core powered across a
+ * system suspend while any instance is open (pm_runtime_force_resume() then
+ * has nothing to undo).
+ */
+static __maybe_unused int venus_system_suspend(struct device *dev)
+{
+	struct venus_core *core = dev_get_drvdata(dev);
+	bool busy;
+
+	if (of_device_is_compatible(dev->of_node, "qcom,msm8998-venus")) {
+		mutex_lock(&core->lock);
+		busy = !list_empty(&core->instances);
+		mutex_unlock(&core->lock);
+		if (busy)
+			return 0;
+	}
+
+	return pm_runtime_force_suspend(dev);
+}
+
 static const struct dev_pm_ops venus_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(venus_system_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(venus_runtime_suspend, venus_runtime_resume, NULL)
 };
 
