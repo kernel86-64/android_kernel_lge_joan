@@ -687,6 +687,8 @@ CONFIG_QCOM_SPMI_ADC_TM5=y
 CONFIG_QCOM_SPMI_TEMP_ALARM=y
 CONFIG_QCOM_LMH=y
 CONFIG_WATCHDOG=y
+# The APSS watchdog bark (pretimeout) panics with a stack before the bite.
+CONFIG_WATCHDOG_PRETIMEOUT_GOV=y
 CONFIG_XILINX_WATCHDOG=m
 CONFIG_XILINX_WINDOW_WATCHDOG=m
 CONFIG_ARM_SP805_WATCHDOG=y
@@ -1516,6 +1518,11 @@ CONFIG_DETECT_HUNG_TASK=y
 CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30
 CONFIG_BOOTPARAM_HUNG_TASK_PANIC=1
 CONFIG_PANIC_TIMEOUT=10
+# Report soft and hard lockups (buddy detector, no NMI needed) so the
+# kernel log names the culprit before a watchdog reset. Boot with
+# nowatchdog to stop their per-CPU 4 s timer once the port is stable.
+CONFIG_SOFTLOCKUP_DETECTOR=y
+CONFIG_HARDLOCKUP_DETECTOR=y
 CONFIG_DEBUG_FS=y
 CONFIG_CORESIGHT=m
 CONFIG_CORESIGHT_LINK_AND_SINK_TMC=m
