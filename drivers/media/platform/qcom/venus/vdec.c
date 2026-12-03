@@ -388,10 +388,29 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	inst->width = format.fmt.pix_mp.width;
 	inst->height = format.fmt.pix_mp.height;
-	inst->crop.top = 0;
-	inst->crop.left = 0;
-	inst->crop.width = inst->width;
-	inst->crop.height = inst->height;
+
+	/*
+	 * After a source change the visible rectangle comes from the stream,
+	 * and the CAPTURE format the client then sets is the padded buffer
+	 * size (1280x736 for 720p). Keep the stream's rectangle instead of
+	 * replacing it with the buffer size: clients that set the format
+	 * before reading COMPOSE (v4l2_codec2) otherwise show the padding
+	 * rows as part of the picture.
+	 */
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP ||
+	     inst->codec_state == VENUS_DEC_STATE_STOPPED) &&
+	    inst->crop.width && inst->crop.height) {
+		inst->crop.width = min_t(u32, inst->crop.width, inst->width -
+					 min_t(u32, inst->crop.left, inst->width));
+		inst->crop.height = min_t(u32, inst->crop.height, inst->height -
+					  min_t(u32, inst->crop.top, inst->height));
+	} else {
+		inst->crop.top = 0;
+		inst->crop.left = 0;
+		inst->crop.width = inst->width;
+		inst->crop.height = inst->height;
+	}
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		inst->fmt_out = fmt;
@@ -1561,6 +1580,12 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	v4l2_m2m_buf_done(vbuf, state);
 }
 
+/* @size is @coded less the padding to whole 16x16 macroblocks */
+static bool vdec_size_is_padded(u32 size, u32 coded)
+{
+	return size && size <= coded && coded - size < 16;
+}
+
 static void vdec_event_change(struct venus_inst *inst,
 			      struct hfi_event_data *ev_data, bool sufficient)
 {
@@ -1590,6 +1615,27 @@ static void vdec_event_change(struct venus_inst *inst,
 		inst->crop.top = ev_data->input_crop.top;
 		inst->crop.width = ev_data->input_crop.width;
 		inst->crop.height = ev_data->input_crop.height;
+	} else if (inst->codec_state == VENUS_DEC_STATE_INIT &&
+		   vdec_size_is_padded(inst->out_width, ev_data->width) &&
+		   vdec_size_is_padded(inst->out_height, ev_data->height)) {
+		/*
+		 * VIDEO.VE.4.4 (msm8998) reports the coded size, padded to whole
+		 * macroblocks, and no crop: 1920x1088 for 1080p H.264. Until
+		 * the first event, out_width/out_height hold the size the client
+		 * set on the OUTPUT queue, normally the container's picture
+		 * size: use it when only that padding separates the two.
+		 */
+		inst->crop.left = 0;
+		inst->crop.top = 0;
+		inst->crop.width = inst->out_width;
+		inst->crop.height = inst->out_height;
+	} else if (inst->codec_state != VENUS_DEC_STATE_INIT &&
+		   ev_data->width == inst->out_width &&
+		   ev_data->height == inst->out_height &&
+		   inst->crop.width && inst->crop.height &&
+		   inst->crop.left + inst->crop.width <= ev_data->width &&
+		   inst->crop.top + inst->crop.height <= ev_data->height) {
+		/* Same coded size as the last event (e.g. a seek): keep the crop. */
 	} else {
 		inst->crop.left = 0;
 		inst->crop.top = 0;
