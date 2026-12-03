@@ -1286,6 +1286,20 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
 		venus_helper_free_dpb_bufs(inst);
 		break;
+	case VENUS_DEC_STATE_INIT:
+	case VENUS_DEC_STATE_CAPTURE_SETUP:
+		/*
+		 * A client may stream CAPTURE on before the first source change
+		 * event (v4l2_codec2 does), so the firmware can hold CAPTURE
+		 * buffers here. VIDEO.VE.4.4 (msm8998) even waits for one before
+		 * it raises that event, and keeps it: it has started decoding
+		 * into it. The capture setup that follows (STREAMOFF, REQBUFS)
+		 * frees the buffers, so take them back first, as for DRC above.
+		 * Otherwise the firmware writes into the unmapped buffer after
+		 * HFI_CMD_SESSION_CONTINUE: SMMU faults, then a system error.
+		 */
+		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+		break;
 	default:
 		break;
 	}
