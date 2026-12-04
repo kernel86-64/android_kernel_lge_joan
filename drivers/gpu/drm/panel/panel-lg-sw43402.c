@@ -435,6 +435,12 @@ static int sw43402_backlight_update_status(struct backlight_device *bl)
 	u8 dbv;
 	int ret;
 
+	/* drm_panel_disable() blanks the backlight before unprepare(). Keep the
+	 * last AOD DBV while unprepare() preserves the panel in self-refresh.
+	 */
+	if (ctx->in_system_suspend && !brightness)
+		return 0;
+
 	/* No link yet; drm_panel_enable() sends the stored level */
 	if (!ctx->base.prepared)
 		return 0;
