@@ -10,6 +10,7 @@
 #include <linux/of_irq.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/slab.h>
@@ -212,6 +213,12 @@ static irqreturn_t qcom_glink_smem_intr(int irq, void *data)
 {
 	struct qcom_glink_smem *smem = data;
 
+	/* IRQF_NO_SUSPEND bypasses IRQD_WAKEUP_ARMED. Explicitly leave s2idle
+	 * so frozen QRTR clients can consume an incoming modem indication.
+	 */
+	if (device_may_wakeup(&smem->dev))
+		pm_wakeup_dev_event(&smem->dev, 1500, true);
+
 	qcom_glink_native_rx(smem->glink);
 
 	return IRQ_HANDLED;
@@ -353,9 +360,23 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	smem->glink = glink;
 
+	if (of_property_read_bool(node, "wakeup-source")) {
+		ret = device_init_wakeup(dev, true);
+		if (ret)
+			goto err_remove_glink;
+		ret = enable_irq_wake(smem->irq);
+		if (ret) {
+			device_init_wakeup(dev, false);
+			goto err_remove_glink;
+		}
+	}
+
 	enable_irq(smem->irq);
 
 	return smem;
+
+err_remove_glink:
+	qcom_glink_native_remove(glink);
 
 err_free_mbox:
 	mbox_free_channel(smem->mbox_chan);
@@ -372,6 +393,10 @@ void qcom_glink_smem_unregister(struct qcom_glink_smem *smem)
 	struct qcom_glink *glink = smem->glink;
 
 	disable_irq(smem->irq);
+	if (device_can_wakeup(&smem->dev)) {
+		disable_irq_wake(smem->irq);
+		device_init_wakeup(&smem->dev, false);
+	}
 
 	qcom_glink_native_remove(glink);
 
