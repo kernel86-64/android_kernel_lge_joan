@@ -1275,6 +1275,16 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	/*
+	 * The delayed work skips its list while either queue is off, and only
+	 * a released reference schedules it again: run it now for buffers
+	 * whose reference was released meanwhile (a seek that restarts OUTPUT
+	 * only), or they wait for the next release.
+	 */
+	if (inst->streamon_out && inst->streamon_cap &&
+	    !list_empty(&inst->delayed_process))
+		schedule_work(&inst->delayed_process_work);
+
 	mutex_unlock(&inst->lock);
 	return 0;
 
@@ -1292,6 +1302,23 @@ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
 
 	while ((buf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx)))
 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+}
+
+/*
+ * A CAPTURE buffer queued while the firmware still holds it as a reference
+ * (READONLY) waits on inst->delayed_process. Stopping CAPTURE hands every
+ * queued buffer back to the client, so the list must forget them too.
+ * Otherwise the delayed work sends a stale entry later: a buffer the client
+ * owns, or one it has queued again and the firmware already has. VIDEO.VE.4.4
+ * (msm8998) asserts on that second FTB (Err_Fatal vbuffer.c:569) a few seeks
+ * into a VP9 stream, and after REQBUFS the entries point to freed buffers.
+ */
+static void vdec_forget_delayed_bufs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list)
+		list_del_init(&buf->ref_list);
 }
 
 static int vdec_stop_capture(struct venus_inst *inst)
@@ -1382,6 +1409,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		ret = vdec_stop_output(inst);
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		vdec_forget_delayed_bufs(inst);
 
 	inst->session_error = 0;
 
