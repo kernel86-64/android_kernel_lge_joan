@@ -1410,8 +1410,17 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		vdec_forget_delayed_bufs(inst);
+	} else {
+		/*
+		 * Every queued input came back and the firmware flushed the
+		 * frames still pending: no decoded frame will claim their
+		 * timestamp entries any more. Without this they leak, one set
+		 * per seek, until no slot is free ("no free slot").
+		 */
+		memset(inst->tss, 0, sizeof(inst->tss));
+	}
 
 	inst->session_error = 0;
 
@@ -1618,11 +1627,19 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 			if (!bytesused)
 				state = VB2_BUF_STATE_ERROR;
 		}
+
+		venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 	} else {
+		/*
+		 * An input buffer keeps the timestamp the client queued it with:
+		 * the firmware reports none for it (timestamp_us is always 0
+		 * here), and a lookup by 0 would take a stale entry's timestamp.
+		 * After a flush right behind the first frame, the next input
+		 * buffer came back stamped 0, the client could not match it to
+		 * its frame, and decoding stalled (VLC fell back to software).
+		 */
 		vbuf->sequence = inst->sequence_out++;
 	}
-
-	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		venus_helper_acquire_buf_ref(vbuf);
