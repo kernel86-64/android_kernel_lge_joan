@@ -723,6 +723,8 @@ err_cpucfg_path:
 
 void venus_close_common(struct venus_inst *inst, struct file *filp)
 {
+	int ret;
+
 	/*
 	 * Make sure we don't have IRQ/IRQ-thread currently running
 	 * or pending execution, which would race with the inst destruction.
@@ -731,6 +733,17 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
+
+	/* REQBUFS can initialize a firmware session before vb2 allocates any
+	 * buffers. On allocation failure there is no buf_cleanup callback to
+	 * end that session, so closing the file must handle it as well.
+	 */
+	mutex_lock(&inst->lock);
+	ret = hfi_session_deinit(inst);
+	if (ret)
+		hfi_session_abort(inst);
+	mutex_unlock(&inst->lock);
+
 	hfi_session_destroy(inst);
 	v4l2_fh_del(&inst->fh, filp);
 	v4l2_fh_exit(&inst->fh);
