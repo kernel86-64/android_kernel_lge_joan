@@ -267,6 +267,8 @@ int venus_boot(struct venus_core *core)
 		}
 	}
 
+	core->fw.running = true;
+
 	return 0;
 }
 
@@ -274,10 +276,21 @@ int venus_shutdown(struct venus_core *core)
 {
 	int ret;
 
+	/*
+	 * System-error recovery stops the firmware as soon as an attempt
+	 * fails, so the next attempt and remove() may find it stopped
+	 * already; do not ask TZ to shut down an image that is not running.
+	 */
+	if (!core->fw.running)
+		return 0;
+
 	if (core->use_tz)
 		ret = qcom_pas_shutdown(VENUS_PAS_ID);
 	else
 		ret = venus_shutdown_no_tz(core);
+
+	if (!ret)
+		core->fw.running = false;
 
 	return ret;
 }
