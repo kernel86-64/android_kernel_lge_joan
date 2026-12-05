@@ -691,6 +691,13 @@
 };
 
 &pmi8998_charger {
+	interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x14 0x4 IRQ_TYPE_EDGE_BOTH>;
+	interrupt-names = "usb-plugin", "bat-ov", "wdog-bark",
+			  "usbin-icl-change", "dc-plugin";
 	qcom,usb-icl-ua = <2000000>;
 	qcom,fcc-max-ua = <3300000>;
 	/* LG CHG_MONITOR steps, see the skin-thermal charge trips */
@@ -1514,6 +1521,17 @@
  */
 &blsp1_i2c1 {
 	status = "okay";
+
+	/* LG IDTP9223: BLSP1 QUP1, RX disable on PMI8998 GPIO9. */
+	wireless-charger@61 {
+		compatible = "idt,p9223";
+		reg = <0x61>;
+		disable-gpios = <&pmi8998_gpios 9 GPIO_ACTIVE_HIGH>;
+		interrupt-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+		power-supplies = <&pmi8998_fg>;
+		charger-supply = <&pmi8998_charger>;
+		wakeup-source;
+	};
 
 	es9218p: headphone-dac@48 {
 		compatible = "ess,es9218p";

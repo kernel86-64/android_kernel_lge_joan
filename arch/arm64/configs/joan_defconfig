@@ -1537,3 +1537,5 @@ CONFIG_MEMTEST=y
 # msm8998 branding: build all in-tree and out-of-tree modules for the same release.
 CONFIG_LOCALVERSION="-msm8998"
 # CONFIG_LOCALVERSION_AUTO is not set
+
+CONFIG_CHARGER_IDTP9223=y

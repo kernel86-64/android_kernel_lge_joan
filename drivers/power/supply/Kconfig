@@ -1210,4 +1210,12 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config CHARGER_IDTP9223
+	tristate "IDT P9223 wireless power receiver"
+	depends on I2C && GPIOLIB && ALARMTIMER
+	help
+	  Report Qi/PMA receiver presence and inhibit the receiver using its
+	  disable GPIO when the battery is too hot, cold, or cannot be read.
+	  A wake alarm continues temperature monitoring during system suspend.
+
 endif # POWER_SUPPLY

@@ -529,8 +529,10 @@ static int pmi8998_fg_notifier_call(struct notifier_block *nb, unsigned long val
 	union power_supply_propval propval;
 	int ret;
 
-	if (psy == chip->chg_psy) {
-		ret = power_supply_get_property(psy,
+	/* Receiver attach, thermal cutoff and detach also change charge status. */
+	if (chip->chg_psy && (psy == chip->chg_psy ||
+			     psy->desc->type == POWER_SUPPLY_TYPE_WIRELESS)) {
+		ret = power_supply_get_property(chip->chg_psy,
 						POWER_SUPPLY_PROP_STATUS, &propval);
 		if (ret)
 			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
