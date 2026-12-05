@@ -609,6 +609,11 @@ exit:
 		switch (ar->state) {
 		case ATH10K_STATE_ON:
 			ar->state = ATH10K_STATE_RESTARTING;
+			/* mac80211 restarts directly after a failed WoW resume,
+			 * without calling ->stop(). Tear down the old core and
+			 * firmware session before ->start() configures them again.
+			 */
+			ath10k_halt(ar);
 			ret = 1;
 			break;
 		case ATH10K_STATE_OFF:

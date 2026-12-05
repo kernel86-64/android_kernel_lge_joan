@@ -1926,9 +1926,12 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 		/*
 		 * res is 1, which means the driver requested
 		 * to go through a regular reset on wakeup.
-		 * restore local->suspended in this case.
+		 * restore local->suspended in this case. Mark the reset as a
+		 * reconfiguration so RESTART completion can request station
+		 * disconnects and the normal restart bookkeeping runs.
 		 */
 		reconfig_due_to_wowlan = true;
+		local->in_reconfig = true;
 		local->suspended = true;
 	}
 #endif
