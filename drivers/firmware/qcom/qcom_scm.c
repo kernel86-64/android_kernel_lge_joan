@@ -512,7 +512,15 @@ static int qcom_scm_disable_sdi(void)
 	ret = qcom_scm_clk_enable();
 	if (ret)
 		return ret;
-	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	/*
+	 * Atomic, not yielding. The vendor issues this one with
+	 * scm_call2_atomic() and mainline's yielding call is refused by at
+	 * least one firmware: on msm8998 it returns status 2 and SDI stays
+	 * enabled, which leaves the board hanging in debug mode on a reboot or
+	 * a watchdog bite rather than resetting.
+	 */
+	ret = qcom_scm_call_atomic(__scm->dev, &desc, &res);
 
 	qcom_scm_clk_disable();
 
@@ -1170,6 +1178,65 @@ int qcom_scm_io_writel(phys_addr_t addr, unsigned int val)
 	return qcom_scm_call_atomic(__scm->dev, &desc, NULL);
 }
 EXPORT_SYMBOL_GPL(qcom_scm_io_writel);
+
+/**
+ * qcom_scm_deassert_ps_hold_available() - is PS_HOLD owned by the secure world?
+ *
+ * May sleep: __qcom_scm_is_call_available() issues a non-atomic SCM call, so a
+ * caller that needs the answer on the restart path must ask at probe time and
+ * cache it.
+ *
+ * Return: true if the firmware implements the PS_HOLD deassert.
+ */
+bool qcom_scm_deassert_ps_hold_available(void)
+{
+	return __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_PWR,
+					    QCOM_SCM_PWR_IO_DEASSERT_PS_HOLD);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_deassert_ps_hold_available);
+
+/**
+ * qcom_scm_deassert_ps_hold() - drop PS_HOLD through the secure world
+ *
+ * Takes the platform down. Does not return when the firmware honours it, so
+ * the caller must have a fallback for the case where it does.
+ *
+ * Return: never, on success. The firmware's status if it declined.
+ */
+int qcom_scm_deassert_ps_hold(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_PWR,
+		.cmd = QCOM_SCM_PWR_IO_DEASSERT_PS_HOLD,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = 0,
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+
+	return qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_deassert_ps_hold);
+
+/**
+ * qcom_scm_halt_spmi_pmic_arbiter() - stop SPMI traffic to the PMIC
+ *
+ * Dropping PS_HOLD in the middle of an SPMI transaction locks up some PMICs,
+ * so the vendor halts the arbiter first. Best-effort: a firmware without the
+ * call simply returns an error, which is why this has no availability query.
+ */
+void qcom_scm_halt_spmi_pmic_arbiter(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_PWR,
+		.cmd = QCOM_SCM_PWR_IO_DISABLE_PMIC_ARBITER,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = 0,
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+
+	qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_halt_spmi_pmic_arbiter);
 
 /**
  * qcom_scm_restore_sec_cfg_available() - Check if secure environment
@@ -2976,8 +3043,13 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	/*
 	 * Disable SDI if indicated by DT that it is enabled by default.
 	 */
-	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode)
-		qcom_scm_disable_sdi();
+	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode) {
+		int sdi = qcom_scm_disable_sdi();
+
+		/* SDI left on turns a reboot or watchdog bite into a debug hang */
+		if (sdi)
+			dev_warn(scm->dev, "failed to disable SDI: %d\n", sdi);
+	}
 
 	/*
 	 * Initialize the QSEECOM interface.

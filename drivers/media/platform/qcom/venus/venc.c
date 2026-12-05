@@ -5,6 +5,7 @@
  */
 #include <linux/clk.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -1471,6 +1472,18 @@ static void venc_inst_init(struct venus_inst *inst)
 	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
 }
 
+/*
+ * msm8998: keep the core out of power collapse while an instance is open.
+ * VIDEO.VE.4.4 comes back from a runtime power collapse fine when no session
+ * is open, but collapsing with an encoder session open (an idle screen
+ * recording) reset the SoC a moment later. Take a usage reference that does
+ * not power the core up; it only stops the core from suspending until close.
+ */
+static bool venc_hold_core(struct venus_core *core)
+{
+	return of_device_is_compatible(core->dev->of_node, "qcom,msm8998-venus");
+}
+
 static int venc_open(struct file *file)
 {
 	struct venus_core *core = video_drvdata(file);
@@ -1525,6 +1538,9 @@ static int venc_open(struct file *file)
 	if (ret)
 		goto err_m2m_ctx_release;
 
+	if (venc_hold_core(core))
+		pm_runtime_get_noresume(core->dev);
+
 	v4l2_fh_init(&inst->fh, core->vdev_enc);
 
 	inst->fh.ctrl_handler = &inst->ctrl_handler;
@@ -1550,6 +1566,8 @@ static int venc_close(struct file *file)
 
 	venc_pm_get(inst);
 	venus_close_common(inst, file);
+	if (venc_hold_core(inst->core))
+		pm_runtime_put(inst->core->dev);
 	inst->enc_state = VENUS_ENC_STATE_DEINIT;
 	venc_pm_put(inst, false);
 
@@ -1651,9 +1669,33 @@ static __maybe_unused int venc_runtime_resume(struct device *dev)
 	return ret;
 }
 
+/*
+ * msm8998: genpd powers the Venus domains off in the noirq phase of a system
+ * suspend whatever the core's runtime state, and that loses the firmware with
+ * any open session: a paused video was stuck after resume and Venus stayed in
+ * a runtime PM error until reboot. Refuse the system suspend while an instance
+ * is open; Android retries once the player has released its codec.
+ */
+static __maybe_unused int venc_system_suspend(struct device *dev)
+{
+	struct venus_core *core = dev_get_drvdata(dev);
+	bool busy;
+
+	if (venc_hold_core(core)) {
+		mutex_lock(&core->lock);
+		busy = !list_empty(&core->instances);
+		mutex_unlock(&core->lock);
+		if (busy) {
+			dev_info_ratelimited(dev, "instance open, refusing system suspend\n");
+			return -EBUSY;
+		}
+	}
+
+	return pm_runtime_force_suspend(dev);
+}
+
 static const struct dev_pm_ops venc_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(venc_system_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(venc_runtime_suspend, venc_runtime_resume, NULL)
 };
 

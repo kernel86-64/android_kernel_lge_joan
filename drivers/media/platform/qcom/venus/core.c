@@ -90,7 +90,8 @@ static const struct hfi_core_ops venus_core_ops = {
  * GDSC refusing to power on after a firmware assert, say -- would otherwise
  * retry for as long as the machine is up. Give up after this many consecutive
  * failures and leave core->sys_error set, which makes every HFI entry point
- * fail cleanly instead of hanging.
+ * fail cleanly instead of hanging. Each failed attempt stops the firmware
+ * before it lets go of the core, so giving up leaves nothing running on it.
  */
 #define VENUS_MAX_RECOVERY_ATTEMPTS 5
 
@@ -166,12 +167,33 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
+	if (failed) {
+		/*
+		 * venus_boot() may have started the firmware although HFI never
+		 * came up (on msm8998 the usual failure is hfi_core_init()
+		 * timing out). Stop it while this attempt still holds the core
+		 * powered. Left running, it would be powered off without the
+		 * power-collapse handshake at the next runtime suspend: the
+		 * core is not CORE_INIT, so hfi_core_suspend() does nothing and
+		 * the clocks and GDSCs go away under a live ARM9. The next
+		 * attempt would have stopped it first thing anyway.
+		 */
+		disable_irq(core->irq);
+
+		mutex_lock(&core->lock);
+		core->ops->core_deinit(core);
+		ret = venus_shutdown(core);
+		mutex_unlock(&core->lock);
+		if (ret)
+			dev_warn(core->dev,
+				 "could not stop the firmware after a failed recovery (%d)\n",
+				 ret);
+	}
+
 	pm_runtime_put_sync(core->dev);
 
 	if (failed) {
 		unsigned long delay_ms;
-
-		disable_irq_nosync(core->irq);
 
 		if (++core->sys_error_attempts >= VENUS_MAX_RECOVERY_ATTEMPTS) {
 			dev_err(core->dev,
@@ -596,13 +618,6 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_of_depopulate;
 
-	/*
-	 * msm8998: the firmware does not survive any power collapse (see
-	 * venus_runtime_resume); keep the core powered while bound.
-	 */
-	if (IS_V3(core))
-		pm_runtime_forbid(dev);
-
 	ret = pm_runtime_put_sync(dev);
 	if (ret) {
 		pm_runtime_get_noresume(dev);
@@ -692,6 +707,15 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	const struct venus_pm_ops *pm_ops = core->pm_ops;
 	int ret;
 
+	/*
+	 * hfi_core_suspend() runs the power-collapse handshake (idle check,
+	 * prepare for collapse, AXI halt) only for a core in CORE_INIT. With
+	 * the firmware started but HFI not up, powering off would cut clocks
+	 * under a running ARM9; stay up until venus_shutdown() has stopped it.
+	 */
+	if (core->fw.running && core->state != CORE_INIT)
+		return -EBUSY;
+
 	ret = hfi_core_suspend(core);
 	if (ret)
 		return ret;
@@ -777,9 +801,34 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 	return hfi_core_resume(core, false);
 }
 
+/*
+ * msm8998: VIDEO.VE.4.4 comes back from a power collapse with no session
+ * open (runtime suspend once the last instance is closed), but collapsing
+ * with a session open reset the SoC moments later. The decoder and encoder
+ * hold a usage reference while an instance exists, which runtime PM honours
+ * but pm_runtime_force_suspend() does not. Leaving the core alone is not
+ * enough either: genpd powers the domains off in the noirq phase anyway. So
+ * refuse a system suspend while any instance is open (the decoder and encoder
+ * devices, suspended first, already do).
+ */
+static __maybe_unused int venus_system_suspend(struct device *dev)
+{
+	struct venus_core *core = dev_get_drvdata(dev);
+	bool busy;
+
+	if (of_device_is_compatible(dev->of_node, "qcom,msm8998-venus")) {
+		mutex_lock(&core->lock);
+		busy = !list_empty(&core->instances);
+		mutex_unlock(&core->lock);
+		if (busy)
+			return -EBUSY;
+	}
+
+	return pm_runtime_force_suspend(dev);
+}
+
 static const struct dev_pm_ops venus_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(venus_system_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(venus_runtime_suspend, venus_runtime_resume, NULL)
 };
 

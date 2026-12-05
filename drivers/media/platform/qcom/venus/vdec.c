@@ -4,7 +4,9 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -387,10 +389,29 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	inst->width = format.fmt.pix_mp.width;
 	inst->height = format.fmt.pix_mp.height;
-	inst->crop.top = 0;
-	inst->crop.left = 0;
-	inst->crop.width = inst->width;
-	inst->crop.height = inst->height;
+
+	/*
+	 * After a source change the visible rectangle comes from the stream,
+	 * and the CAPTURE format the client then sets is the padded buffer
+	 * size (1280x736 for 720p). Keep the stream's rectangle instead of
+	 * replacing it with the buffer size: clients that set the format
+	 * before reading COMPOSE (v4l2_codec2) otherwise show the padding
+	 * rows as part of the picture.
+	 */
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP ||
+	     inst->codec_state == VENUS_DEC_STATE_STOPPED) &&
+	    inst->crop.width && inst->crop.height) {
+		inst->crop.width = min_t(u32, inst->crop.width, inst->width -
+					 min_t(u32, inst->crop.left, inst->width));
+		inst->crop.height = min_t(u32, inst->crop.height, inst->height -
+					  min_t(u32, inst->crop.top, inst->height));
+	} else {
+		inst->crop.top = 0;
+		inst->crop.left = 0;
+		inst->crop.width = inst->width;
+		inst->crop.height = inst->height;
+	}
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		inst->fmt_out = fmt;
@@ -804,8 +825,15 @@ static int vdec_output_conf(struct venus_inst *inst)
 			return ret;
 	}
 
-	/* Force searching UBWC formats for bigger then HD resolutions */
-	if (width > 1920 && height > ALIGN(1080, 32))
+	/*
+	 * Force searching UBWC formats for bigger then HD resolutions. Not on
+	 * msm8998: in that split mode (UBWC DPB, linear OPB) VIDEO.VE.4.4
+	 * never raises the first sequence change event while CAPTURE buffers
+	 * are queued but no DPB is set yet, so streams above 1080p never start.
+	 * It decodes 1440p and 4K bit-exact into the linear OPB directly.
+	 */
+	if (width > 1920 && height > ALIGN(1080, 32) &&
+	    !of_device_is_compatible(core->dev->of_node, "qcom,msm8998-venus"))
 		ubwc = true;
 
 	/* For Venus v4/v6 UBWC format is mandatory */
@@ -1247,6 +1275,16 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	/*
+	 * The delayed work skips its list while either queue is off, and only
+	 * a released reference schedules it again: run it now for buffers
+	 * whose reference was released meanwhile (a seek that restarts OUTPUT
+	 * only), or they wait for the next release.
+	 */
+	if (inst->streamon_out && inst->streamon_cap &&
+	    !list_empty(&inst->delayed_process))
+		schedule_work(&inst->delayed_process_work);
+
 	mutex_unlock(&inst->lock);
 	return 0;
 
@@ -1264,6 +1302,23 @@ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
 
 	while ((buf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx)))
 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+}
+
+/*
+ * A CAPTURE buffer queued while the firmware still holds it as a reference
+ * (READONLY) waits on inst->delayed_process. Stopping CAPTURE hands every
+ * queued buffer back to the client, so the list must forget them too.
+ * Otherwise the delayed work sends a stale entry later: a buffer the client
+ * owns, or one it has queued again and the firmware already has. VIDEO.VE.4.4
+ * (msm8998) asserts on that second FTB (Err_Fatal vbuffer.c:569) a few seeks
+ * into a VP9 stream, and after REQBUFS the entries point to freed buffers.
+ */
+static void vdec_forget_delayed_bufs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list)
+		list_del_init(&buf->ref_list);
 }
 
 static int vdec_stop_capture(struct venus_inst *inst)
@@ -1285,6 +1340,20 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
 		venus_helper_free_dpb_bufs(inst);
+		break;
+	case VENUS_DEC_STATE_INIT:
+	case VENUS_DEC_STATE_CAPTURE_SETUP:
+		/*
+		 * A client may stream CAPTURE on before the first source change
+		 * event (v4l2_codec2 does), so the firmware can hold CAPTURE
+		 * buffers here. VIDEO.VE.4.4 (msm8998) even waits for one before
+		 * it raises that event, and keeps it: it has started decoding
+		 * into it. The capture setup that follows (STREAMOFF, REQBUFS)
+		 * frees the buffers, so take them back first, as for DRC above.
+		 * Otherwise the firmware writes into the unmapped buffer after
+		 * HFI_CMD_SESSION_CONTINUE: SMMU faults, then a system error.
+		 */
+		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
 		break;
 	default:
 		break;
@@ -1340,6 +1409,18 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		ret = vdec_stop_output(inst);
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		vdec_forget_delayed_bufs(inst);
+	} else {
+		/*
+		 * Every queued input came back and the firmware flushed the
+		 * frames still pending: no decoded frame will claim their
+		 * timestamp entries any more. Without this they leak, one set
+		 * per seek, until no slot is free ("no free slot").
+		 */
+		memset(inst->tss, 0, sizeof(inst->tss));
+	}
 
 	inst->session_error = 0;
 
@@ -1444,11 +1525,58 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	mutex_unlock(&inst->lock);
 }
 
+/*
+ * Clean the CPU caches of the bitstream in an imported buffer before the
+ * firmware reads it. vb2 syncs a dma-buf only when it first maps it, and
+ * keeps it mapped across QBUF/DQBUF. Codec2 fills its input buffers through
+ * cached ION (system heap) mappings and never syncs them: Qualcomm's msm_vidc
+ * cleaned input buffers itself on every QBUF, and AOSP relies on that.
+ * Without this, every reused input buffer hands the firmware stale
+ * bitstream: wrong pictures and DATACORRUPT flags from the first reuse on,
+ * with no fault anywhere.
+ *
+ * Clean only the payload. Codec2's input buffers are about 16 MiB, and
+ * cleaning the whole dma-buf on every QBUF kept a CPU core busy at 1440p,
+ * which made players drop frames. vb2 does not expose the attachment's
+ * scatterlist, so sync through the device address a page at a time: the
+ * IOMMU DMA ops resolve each page to its physical address.
+ */
+static void vdec_clean_bitstream(struct vb2_buffer *vb)
+{
+	struct device *dev = vb->vb2_queue->dev;
+	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	u32 end = min(vb2_get_plane_payload(vb, 0), vb2_plane_size(vb, 0));
+	u32 pos = vb->planes[0].data_offset;
+
+	while (pos < end) {
+		u32 len = min_t(u32, end - pos,
+				PAGE_SIZE - offset_in_page(addr + pos));
+
+		dma_sync_single_for_device(dev, addr + pos, len, DMA_TO_DEVICE);
+		pos += len;
+	}
+}
+
+static int vdec_buf_prepare(struct vb2_buffer *vb)
+{
+	int ret;
+
+	ret = venus_helper_vb2_buf_prepare(vb);
+	if (ret)
+		return ret;
+
+	if (vb->memory == VB2_MEMORY_DMABUF &&
+	    V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
+		vdec_clean_bitstream(vb);
+
+	return 0;
+}
+
 static const struct vb2_ops vdec_vb2_ops = {
 	.queue_setup = vdec_queue_setup,
 	.buf_init = vdec_buf_init,
 	.buf_cleanup = vdec_buf_cleanup,
-	.buf_prepare = venus_helper_vb2_buf_prepare,
+	.buf_prepare = vdec_buf_prepare,
 	.start_streaming = vdec_start_streaming,
 	.stop_streaming = vdec_stop_streaming,
 	.buf_queue = vdec_vb2_buf_queue,
@@ -1499,11 +1627,19 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 			if (!bytesused)
 				state = VB2_BUF_STATE_ERROR;
 		}
+
+		venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 	} else {
+		/*
+		 * An input buffer keeps the timestamp the client queued it with:
+		 * the firmware reports none for it (timestamp_us is always 0
+		 * here), and a lookup by 0 would take a stale entry's timestamp.
+		 * After a flush right behind the first frame, the next input
+		 * buffer came back stamped 0, the client could not match it to
+		 * its frame, and decoding stalled (VLC fell back to software).
+		 */
 		vbuf->sequence = inst->sequence_out++;
 	}
-
-	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		venus_helper_acquire_buf_ref(vbuf);
@@ -1518,6 +1654,12 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	}
 
 	v4l2_m2m_buf_done(vbuf, state);
+}
+
+/* @size is @coded less the padding to whole 16x16 macroblocks */
+static bool vdec_size_is_padded(u32 size, u32 coded)
+{
+	return size && size <= coded && coded - size < 16;
 }
 
 static void vdec_event_change(struct venus_inst *inst,
@@ -1549,6 +1691,27 @@ static void vdec_event_change(struct venus_inst *inst,
 		inst->crop.top = ev_data->input_crop.top;
 		inst->crop.width = ev_data->input_crop.width;
 		inst->crop.height = ev_data->input_crop.height;
+	} else if (inst->codec_state == VENUS_DEC_STATE_INIT &&
+		   vdec_size_is_padded(inst->out_width, ev_data->width) &&
+		   vdec_size_is_padded(inst->out_height, ev_data->height)) {
+		/*
+		 * VIDEO.VE.4.4 (msm8998) reports the coded size, padded to whole
+		 * macroblocks, and no crop: 1920x1088 for 1080p H.264. Until
+		 * the first event, out_width/out_height hold the size the client
+		 * set on the OUTPUT queue, normally the container's picture
+		 * size: use it when only that padding separates the two.
+		 */
+		inst->crop.left = 0;
+		inst->crop.top = 0;
+		inst->crop.width = inst->out_width;
+		inst->crop.height = inst->out_height;
+	} else if (inst->codec_state != VENUS_DEC_STATE_INIT &&
+		   ev_data->width == inst->out_width &&
+		   ev_data->height == inst->out_height &&
+		   inst->crop.width && inst->crop.height &&
+		   inst->crop.left + inst->crop.width <= ev_data->width &&
+		   inst->crop.top + inst->crop.height <= ev_data->height) {
+		/* Same coded size as the last event (e.g. a seek): keep the crop. */
 	} else {
 		inst->crop.left = 0;
 		inst->crop.top = 0;
@@ -1723,6 +1886,18 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	return vb2_queue_init(dst_vq);
 }
 
+/*
+ * msm8998: keep the core out of power collapse while an instance is open.
+ * VIDEO.VE.4.4 comes back from a runtime power collapse fine when no session
+ * is open, but collapsing with an encoder session open (an idle screen
+ * recording) reset the SoC a moment later. Take a usage reference that does
+ * not power the core up; it only stops the core from suspending until close.
+ */
+static bool vdec_hold_core(struct venus_core *core)
+{
+	return of_device_is_compatible(core->dev->of_node, "qcom,msm8998-venus");
+}
+
 static int vdec_open(struct file *file)
 {
 	struct venus_core *core = video_drvdata(file);
@@ -1782,6 +1957,9 @@ static int vdec_open(struct file *file)
 	if (ret)
 		goto err_m2m_ctx_release;
 
+	if (vdec_hold_core(core))
+		pm_runtime_get_noresume(core->dev);
+
 	v4l2_fh_init(&inst->fh, core->vdev_dec);
 
 	inst->fh.ctrl_handler = &inst->ctrl_handler;
@@ -1808,6 +1986,8 @@ static int vdec_close(struct file *file)
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
+	if (vdec_hold_core(inst->core))
+		pm_runtime_put(inst->core->dev);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);
 
@@ -1909,9 +2089,33 @@ static __maybe_unused int vdec_runtime_resume(struct device *dev)
 	return ret;
 }
 
+/*
+ * msm8998: genpd powers the Venus domains off in the noirq phase of a system
+ * suspend whatever the core's runtime state, and that loses the firmware with
+ * any open session: a paused video was stuck after resume and Venus stayed in
+ * a runtime PM error until reboot. Refuse the system suspend while an instance
+ * is open; Android retries once the player has released its codec.
+ */
+static __maybe_unused int vdec_system_suspend(struct device *dev)
+{
+	struct venus_core *core = dev_get_drvdata(dev);
+	bool busy;
+
+	if (vdec_hold_core(core)) {
+		mutex_lock(&core->lock);
+		busy = !list_empty(&core->instances);
+		mutex_unlock(&core->lock);
+		if (busy) {
+			dev_info_ratelimited(dev, "instance open, refusing system suspend\n");
+			return -EBUSY;
+		}
+	}
+
+	return pm_runtime_force_suspend(dev);
+}
+
 static const struct dev_pm_ops vdec_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(vdec_system_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(vdec_runtime_suspend, vdec_runtime_resume, NULL)
 };
 

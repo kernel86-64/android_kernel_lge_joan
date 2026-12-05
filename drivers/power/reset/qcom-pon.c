@@ -11,6 +11,28 @@
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
+#include <linux/string.h>
+
+#define PON_PERPH_SUBTYPE		0x05
+#define  PON_SUBTYPE_PRIMARY		0x01
+#define  PON_SUBTYPE_1REG		0x03
+#define  PON_SUBTYPE_GEN2_SECONDARY	0x05
+
+/* Reset-source registers; gen2 PMICs moved them up to 0xc0 */
+#define PON_GEN1_PON_REASON1		0x08
+#define PON_GEN1_WARM_RESET_REASON1	0x0a
+#define PON_GEN1_WARM_RESET_REASON2	0x0b
+#define  PON_GEN1_WARM_RESET_TFT	BIT(4)
+#define PON_GEN1_POFF_REASON1		0x0c
+#define PON_GEN2_PON_REASON1		0xc0
+#define PON_GEN2_WARM_RESET_REASON1	0xc2
+#define PON_GEN2_POFF_REASON1		0xc5
+#define PON_GEN2_OFF_REASON		0xc7
+#define  PON_GEN2_POFF_SEQ		BIT(7)
+#define  PON_GEN2_FAULT_SEQ		BIT(6)
+#define  PON_GEN2_S3_RESET_SEQ		BIT(5)
+#define PON_GEN2_FAULT_REASON1		0xc8
+#define PON_GEN2_S3_RESET_REASON	0xca
 
 #define PON_SOFT_RB_SPARE		0x8f
 
@@ -26,6 +48,139 @@ struct qcom_pon {
 	struct reboot_mode_driver reboot_mode;
 	long reason_shift;
 };
+
+/* Bit names follow the downstream qpnp-power-on driver */
+static const char * const qcom_pon_on_reasons[8] = {
+	"hard reset", "SMPL", "RTC alarm", "DC charger", "USB charger",
+	"PON1 (secondary PMIC)", "CBL", "power key",
+};
+
+static const char * const qcom_pon_poff_reasons[16] = {
+	[0] = "software", [1] = "PS_HOLD", [2] = "PMIC watchdog",
+	[3] = "keypad reset 1", [4] = "keypad reset 2",
+	[5] = "power key + RESIN", [6] = "RESIN", [7] = "power key hold",
+	[11] = "charger", [12] = "thermal fault tolerance", [13] = "UVLO",
+	[14] = "overtemperature", [15] = "stage 3 reset",
+};
+
+static const char * const qcom_pon_fault_reasons[16] = {
+	[0] = "GP fault 0", [1] = "GP fault 1", [2] = "GP fault 2",
+	[3] = "GP fault 3", [4] = "MBG fault", [5] = "OVLO", [6] = "UVLO",
+	[7] = "AVDD_RB", [11] = "FAULT_N", [12] = "PBS watchdog",
+	[13] = "PBS NACK", [14] = "restart PON", [15] = "overtemperature",
+};
+
+static const char * const qcom_pon_s3_reasons[8] = {
+	[4] = "FAULT_N", [5] = "PBS watchdog", [6] = "PBS NACK",
+	[7] = "power key and/or RESIN",
+};
+
+static void qcom_pon_decode(char *buf, size_t len, unsigned int val,
+			    const char * const *names, unsigned int count)
+{
+	size_t pos = 0;
+	unsigned int bit;
+
+	for (bit = 0; bit < count; bit++)
+		if (val & BIT(bit))
+			pos += scnprintf(buf + pos, len - pos, "%s%s",
+					 pos ? ", " : "",
+					 names[bit] ?: "reserved");
+	if (!pos)
+		strscpy(buf, "none", len);
+}
+
+/*
+ * Log why the PMIC last powered on and off, as downstream qpnp-power-on did.
+ * A reset that left no kernel log (watchdog bite, PS_HOLD drop, UVLO,
+ * overtemperature) can then still be told apart on the next boot. Read only:
+ * nothing here clears the reason registers.
+ */
+static void qcom_pon_log_reasons(struct qcom_pon *pon)
+{
+	unsigned int subtype, on = 0, warm = 0, warm2 = 0, seq = 0, val = 0, count;
+	const char * const *names = qcom_pon_poff_reasons;
+	const char *source = "power-off";
+	u32 base = pon->baseaddr;
+	char on_s[96], off_s[128];
+	u8 buf[2] = { };
+	bool gen1;
+	int ret;
+
+	ret = regmap_read(pon->regmap, base + PON_PERPH_SUBTYPE, &subtype);
+	if (ret)
+		goto err;
+
+	/* gen3 PMICs split PON into PBS and HLOS peripherals: not decoded */
+	if (subtype < PON_SUBTYPE_PRIMARY || subtype > PON_SUBTYPE_GEN2_SECONDARY)
+		return;
+
+	gen1 = subtype <= PON_SUBTYPE_1REG;
+
+	ret = regmap_read(pon->regmap, base + (gen1 ? PON_GEN1_PON_REASON1 :
+					       PON_GEN2_PON_REASON1), &on);
+	if (!ret)
+		ret = regmap_read(pon->regmap,
+				  base + (gen1 ? PON_GEN1_WARM_RESET_REASON1 :
+					  PON_GEN2_WARM_RESET_REASON1), &warm);
+	if (!ret && gen1)
+		ret = regmap_read(pon->regmap,
+				  base + PON_GEN1_WARM_RESET_REASON2, &warm2);
+	if (ret)
+		goto err;
+
+	qcom_pon_decode(on_s, sizeof(on_s), on, qcom_pon_on_reasons,
+			ARRAY_SIZE(qcom_pon_on_reasons));
+	dev_info(pon->dev,
+		 "power-on reason 0x%02x (%s), %s boot (warm reset reason 0x%02x%02x)\n",
+		 on, on_s, warm || (warm2 & PON_GEN1_WARM_RESET_TFT) ? "warm" : "cold",
+		 warm2, warm);
+
+	if (gen1) {
+		ret = regmap_bulk_read(pon->regmap, base + PON_GEN1_POFF_REASON1,
+				       buf, 2);
+		val = buf[0] | buf[1] << 8;
+		count = ARRAY_SIZE(qcom_pon_poff_reasons);
+	} else {
+		ret = regmap_read(pon->regmap, base + PON_GEN2_OFF_REASON, &seq);
+		if (ret)
+			goto err;
+
+		/* gen2 records one sequence: a power-off, a fault or an S3 reset */
+		count = 8;
+		if (seq & PON_GEN2_POFF_SEQ) {
+			ret = regmap_read(pon->regmap,
+					  base + PON_GEN2_POFF_REASON1, &val);
+		} else if (seq & PON_GEN2_FAULT_SEQ) {
+			ret = regmap_bulk_read(pon->regmap,
+					       base + PON_GEN2_FAULT_REASON1, buf, 2);
+			val = buf[0] | buf[1] << 8;
+			names = qcom_pon_fault_reasons;
+			count = ARRAY_SIZE(qcom_pon_fault_reasons);
+			source = "fault";
+		} else if (seq & PON_GEN2_S3_RESET_SEQ) {
+			ret = regmap_read(pon->regmap,
+					  base + PON_GEN2_S3_RESET_REASON, &val);
+			names = qcom_pon_s3_reasons;
+			source = "S3 reset";
+		}
+	}
+	if (ret)
+		goto err;
+
+	qcom_pon_decode(off_s, sizeof(off_s), val, names, count);
+	if (gen1)
+		dev_info(pon->dev, "last power-off reason 0x%04x (%s)\n",
+			 val, off_s);
+	else
+		dev_info(pon->dev,
+			 "last power-off sequence 0x%02x, %s reason 0x%04x (%s)\n",
+			 seq, source, val, off_s);
+	return;
+
+err:
+	dev_warn(pon->dev, "cannot read power-on/off reasons: %d\n", ret);
+}
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 				    unsigned int magic)
@@ -66,6 +221,8 @@ static int qcom_pon_probe(struct platform_device *pdev)
 				     &pon->baseaddr);
 	if (error)
 		return error;
+
+	qcom_pon_log_reasons(pon);
 
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
 
