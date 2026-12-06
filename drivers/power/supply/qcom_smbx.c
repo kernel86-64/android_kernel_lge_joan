@@ -634,7 +634,7 @@ static void smb_status_change_work(struct work_struct *work)
 	if (regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &charger_type) ||
 	    !(charger_type & ICL_OVERRIDE_LATCH_BIT))
 		smb_set_current_limit(chip, current_ua);
-	mod_delayed_work(system_wq, &chip->step_chg_work, 0);
+	mod_delayed_work(system_dfl_wq, &chip->step_chg_work, 0);
 	power_supply_changed(chip->chg_psy);
 }
 
