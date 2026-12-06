@@ -1879,6 +1879,48 @@
 				};
 			};
 		};
+
+		cluster0-l2-thermal {
+			polling-delay-passive = <250>;
+
+			thermal-sensors = <&tsens0 0>;
+
+			trips {
+				cluster0_l2_alert0: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		bimc-thermal {
+			polling-delay-passive = <250>;
+
+			thermal-sensors = <&tsens1 0>;
+
+			trips {
+				bimc_alert0: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		video-thermal {
+			polling-delay-passive = <250>;
+
+			thermal-sensors = <&tsens1 7>;
+
+			trips {
+				video_alert0: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
 	};
 
 	timer {
