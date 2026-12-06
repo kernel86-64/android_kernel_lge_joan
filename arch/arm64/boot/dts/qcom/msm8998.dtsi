@@ -978,7 +978,7 @@
 		 */
 		opp-2457600000 {
 			opp-hz = /bits/ 64 <2457600000>;
-			opp-peak-kBps = <11863000>;
+			opp-peak-kBps = <14432000>;
 			opp-supported-hw = <0xc>;
 			opp-microwatt = <1751415>;
 			required-opps = <&cprh_opp30>;
@@ -988,7 +988,7 @@
 		/* Speed bin 0 */
 		opp-2419200000 {
 			opp-hz = /bits/ 64 <2419200000>;
-			opp-peak-kBps = <11863000>;
+			opp-peak-kBps = <14432000>;
 			opp-supported-hw = <0x1>;
 			opp-microwatt = <1724049>;
 			required-opps = <&cprh_opp29>;
@@ -1003,7 +1003,7 @@
 		/* Speed bin 0 */
 		opp-2457600000-0 {
 			opp-hz = /bits/ 64 <2457600000>;
-			opp-peak-kBps = <11863000>;
+			opp-peak-kBps = <14432000>;
 			opp-supported-hw = <0x1>;
 			opp-microwatt = <1751415>;
 			required-opps = <&cprh_opp30>;
