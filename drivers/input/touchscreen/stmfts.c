@@ -165,6 +165,7 @@ struct stmfts_data {
 	bool hover_enabled;
 	bool running;
 	bool powered;
+	bool sleeping;
 	bool follow_panel;
 	bool panel_on;
 	bool suspended;
@@ -240,6 +241,9 @@ static void stmfts_report_contact_event(struct stmfts_data *sdata,
 	u8 pressure;
 	u16 x, y;
 
+	if (slot_id >= STMFTS_MAX_FINGERS)
+		return;
+
 	if (sdata->variant->fts3670_contact_layout) {
 		/*
 		 * Byte 3 carries the low nibble of both coordinates, with
@@ -281,6 +285,9 @@ static void stmfts_report_contact_release(struct stmfts_data *sdata,
 					  const u8 event[])
 {
 	u8 slot_id = (event[0] & STMFTS_MASK_TOUCH_ID) >> 4;
+
+	if (slot_id >= STMFTS_MAX_FINGERS)
+		return;
 
 	input_mt_slot(sdata->input, slot_id);
 	input_mt_report_slot_inactive(sdata->input);
@@ -359,13 +366,27 @@ static void stmfts_parse_events(struct stmfts_data *sdata)
 
 		switch (event[0]) {
 		case STMFTS_EV_CONTROLLER_READY:
+			complete(&sdata->cmd_done);
+			/*
+			 * An unexpected controller reset drops any live touch
+			 * state in firmware without emitting leave events.
+			 */
+			for (int j = 0; j < STMFTS_MAX_FINGERS; j++) {
+				input_mt_slot(sdata->input, j);
+				input_mt_report_slot_inactive(sdata->input);
+			}
+			mt_event = true;
+			continue;
+
 		case STMFTS_EV_SLEEP_OUT_CONTROLLER_READY:
 		case STMFTS_EV_STATUS:
 			complete(&sdata->cmd_done);
-			fallthrough;
+			continue;
+
+		case STMFTS_EV_DEBUG:
+			continue;
 
 		case STMFTS_EV_NO_EVENT:
-		case STMFTS_EV_DEBUG:
 			goto out;
 		}
 
@@ -481,6 +502,13 @@ static int stmfts_command(struct stmfts_data *sdata, const u8 cmd)
 static int stmfts_start_sensing(struct stmfts_data *sdata)
 {
 	int err;
+
+	if (sdata->sleeping) {
+		err = stmfts_command(sdata, STMFTS_SLEEP_OUT);
+		if (err)
+			return err;
+		sdata->sleeping = false;
+	}
 
 	err = i2c_smbus_write_byte(sdata->client, STMFTS_MS_MT_SENSE_ON);
 	if (err)
@@ -870,6 +898,14 @@ static int stmfts_configure(struct stmfts_data *sdata)
 	if (err)
 		return err;
 
+	/*
+	 * FTS3670 loads its factory calibration from flash on reset; running
+	 * mutual/self CX tuning and force-cal asynchronously on every screen
+	 * wake corrupts the baseline if the panel is warm or being touched.
+	 */
+	if (sdata->variant->fts3670_bringup)
+		return 0;
+
 	/* optional tuning */
 	err = stmfts_command(sdata, STMFTS_MS_CX_TUNING);
 	if (err)
@@ -963,19 +999,26 @@ static int stmfts_power_on(struct stmfts_data *sdata)
 		 */
 	}
 
-	err = stmfts_read_system_info(sdata);
-	if (err)
-		goto err_disable_irq;
+	if (!sdata->chip_id) {
+		err = stmfts_read_system_info(sdata);
+		if (err)
+			goto err_disable_irq;
+	}
 
 	err = stmfts_configure(sdata);
 	if (err)
 		goto err_disable_irq;
 
-	/*
-	 * At this point no one is using the touchscreen
-	 * and I don't really care about the return value
-	 */
-	(void)i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
+	if (!sdata->running) {
+		/*
+		 * At this point no one is using the touchscreen
+		 * and I don't really care about the return value
+		 */
+		(void)i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
+		sdata->sleeping = true;
+	} else {
+		sdata->sleeping = false;
+	}
 
 	sdata->powered = true;
 
@@ -996,6 +1039,7 @@ static void stmfts_power_off(void *data)
 		return;
 
 	sdata->powered = false;
+	sdata->sleeping = false;
 
 	disable_irq(sdata->client->irq);
 
@@ -1169,14 +1213,13 @@ static int stmfts_probe(struct i2c_client *client)
 	}
 
 	/*
-	 * INPUT_MT_DROP_UNUSED: the controller does not always send a leave
-	 * event for every contact it opened, and a slot left occupied is
-	 * indistinguishable from a finger resting on the screen forever. It
-	 * does re-report every live contact on each scan, so letting the frame
-	 * sync drop whatever was not reported reconciles the state safely.
+	 * FTS3670 uses an event-FIFO reporting enter, motion, and leave deltas
+	 * rather than re-emitting stationary held contacts on every IRQ.
+	 * Dropping unmentioned slots on frame sync therefore releases held
+	 * touches prematurely.
 	 */
 	err = input_mt_init_slots(sdata->input, STMFTS_MAX_FINGERS,
-				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
+				  INPUT_MT_DIRECT);
 	if (err)
 		return err;
 
@@ -1265,6 +1308,8 @@ static int stmfts_runtime_suspend(struct device *dev)
 	ret = i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
 	if (ret)
 		dev_warn(dev, "failed to suspend device: %d\n", ret);
+	else
+		sdata->sleeping = true;
 
 	return ret;
 }
