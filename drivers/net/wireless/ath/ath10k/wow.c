@@ -538,6 +538,10 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	ath10k_mac_wait_tx_complete(ar);
 
+	if (test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
+		     ar->running_fw->fw_file.fw_features))
+		cancel_delayed_work_sync(&ar->wmi.mgmt_tx_timeout_work);
+
 	ret = ath10k_wow_enable(ar);
 	if (ret) {
 		ath10k_warn(ar, "failed to start wow: %d\n", ret);

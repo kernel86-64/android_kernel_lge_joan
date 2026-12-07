@@ -89,6 +89,8 @@
 				  IEEE80211_IFACE_SKIP_SDATA_NOT_IN_DRIVER)
 #define ATH10K_RECOVERY_TIMEOUT_HZ			(5 * HZ)
 #define ATH10K_RECOVERY_MAX_FAIL_COUNT			4
+#define ATH10K_MGMT_TX_TIMEOUT_HZ			(3 * HZ)
+#define ATH10K_MGMT_TX_STUCK_THRESHOLD			3
 
 struct ath10k;
 
@@ -208,6 +210,7 @@ struct ath10k_wmi {
 
 	/* Protected by data_lock */
 	struct idr mgmt_pending_tx;
+	struct delayed_work mgmt_tx_timeout_work;
 
 	u32 num_mem_chunks;
 	u32 rx_decap_mode;
