@@ -50,7 +50,6 @@
 #include "build_assert.c"
 #include "build_bug.c"
 #include "clk.c"
-#include "compat.c"
 #include "completion.c"
 #include "cpu.c"
 #include "cpufreq.c"
@@ -59,6 +58,7 @@
 #include "device.c"
 #include "dma.c"
 #ifdef CONFIG_DMA_SHARED_BUFFER
+#include "dma_fence.c"
 #include "dma-resv.c"
 #endif
 #include "drm.c"
@@ -74,8 +74,8 @@
 #include "kunit.c"
 #include "list.c"
 #include "maple_tree.c"
+#include "math.c"
 #include "mm.c"
-#include "mman.c"
 #include "mutex.c"
 #include "net/genetlink.c"
 #include "of.c"
@@ -87,6 +87,7 @@
 #include "processor.c"
 #include "property.c"
 #include "pwm.c"
+#include "ratelimit.c"
 #include "rbtree.c"
 #include "rcu.c"
 #include "refcount.c"

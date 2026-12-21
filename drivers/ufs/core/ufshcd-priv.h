@@ -37,6 +37,20 @@ static inline void ufs_hwmon_remove(struct ufs_hba *hba) {}
 static inline void ufs_hwmon_notify_event(struct ufs_hba *hba, u8 ee_mask) {}
 #endif
 
+int ufshcd_query_descriptor_retry(struct ufs_hba *hba,
+				  enum query_opcode opcode,
+				  enum desc_idn idn, u8 index,
+				  u8 selector,
+				  u8 *desc_buf, int *buf_len);
+int ufshcd_read_desc_param(struct ufs_hba *hba,
+			   enum desc_idn desc_id,
+			   int desc_index,
+			   u8 param_offset,
+			   u8 *param_read_buf,
+			   u8 param_size);
+int ufshcd_query_attr_retry(struct ufs_hba *hba, enum query_opcode opcode,
+			    enum attr_idn idn, u8 index, u8 selector,
+			    u32 *attr_val);
 int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 		      enum attr_idn idn, u8 index, u8 selector, u32 *attr_val);
 int ufshcd_query_attr_qword(struct ufs_hba *hba, enum query_opcode opcode,
@@ -61,7 +75,6 @@ u32 ufshcd_mcq_read_mcqiacr(struct ufs_hba *hba, int i);
 void ufshcd_mcq_write_mcqiacr(struct ufs_hba *hba, u32 val, int i);
 int ufshcd_try_to_abort_task(struct ufs_hba *hba, int tag);
 void ufshcd_release_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd);
-bool ufshcd_is_scsi_cmd(struct scsi_cmnd *cmd);
 int ufshcd_pause_command_processing(struct ufs_hba *hba, u64 timeout_us);
 void ufshcd_resume_command_processing(struct ufs_hba *hba);
 int ufshcd_scale_clks(struct ufs_hba *hba, unsigned long freq, bool scale_up);
@@ -361,6 +374,11 @@ static inline int ufshcd_update_ee_usr_mask(struct ufs_hba *hba,
 {
 	return ufshcd_update_ee_control(hba, &hba->ee_usr_mask,
 					&hba->ee_drv_mask, set, clr);
+}
+
+static inline int ufshcd_rpm_resume_and_get(struct ufs_hba *hba)
+{
+	return pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
 }
 
 static inline int ufshcd_rpm_get_if_active(struct ufs_hba *hba)

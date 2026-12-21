@@ -1114,6 +1114,7 @@ static int imx351_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int imx351_set_format(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *client_info,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *format)
 {
@@ -1136,6 +1137,7 @@ static int imx351_set_format(struct v4l2_subdev *sd,
 }
 
 static int imx351_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *client_info,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -1168,7 +1170,7 @@ static int imx351_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	return imx351_set_format(&imx351->sd, state, &fmt);
+	return imx351_set_format(&imx351->sd, NULL, state, &fmt);
 }
 
 static const struct v4l2_subdev_video_ops imx351_video_ops = {

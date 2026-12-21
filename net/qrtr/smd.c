@@ -262,7 +262,7 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
 	struct qrtr_smd_dev *qsdev;
 	int rc;
 
-	qsdev = devm_kzalloc(&rpdev->dev, sizeof(*qsdev), GFP_KERNEL);
+	qsdev = devm_kzalloc_obj(&rpdev->dev, *qsdev);
 	if (!qsdev)
 		return -ENOMEM;
 

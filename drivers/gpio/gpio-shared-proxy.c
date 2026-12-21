@@ -186,7 +186,7 @@ static int gpio_shared_proxy_set_config(struct gpio_chip *gc,
 	}
 
 	ret = gpiod_set_config(desc, cfg);
-	if (ret && ret != -ENOTSUPP)
+	if (ret)
 		return ret;
 
 	shared_desc->cfg = cfg;
@@ -337,7 +337,7 @@ static int gpio_shared_proxy_probe(struct auxiliary_device *adev,
 	if (IS_ERR(shared_desc))
 		return PTR_ERR(shared_desc);
 
-	proxy = devm_kzalloc(dev, sizeof(*proxy), GFP_KERNEL);
+	proxy = devm_kzalloc_obj(dev, *proxy);
 	if (!proxy)
 		return -ENOMEM;
 

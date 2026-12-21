@@ -718,6 +718,7 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
 		u32, mask)
 {
 	struct fsnotify_group *group;
+	struct file *file;
 	struct inode *inode;
 	struct path path;
 	struct path alteredpath;
@@ -750,7 +751,8 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
 		return -EINVAL;
 
 	/* verify that this is indeed an inotify instance */
-	if (unlikely(fd_file(f)->f_op != &inotify_fops))
+	file = verify_file(fd_file(f), &inotify_fops);
+	if (unlikely(!file))
 		return -EINVAL;
 
 	if (!(mask & IN_DONT_FOLLOW))
@@ -775,7 +777,7 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
 
 	/* inode held in place by reference to path; group by fget on fd */
 	inode = canonical_path->dentry->d_inode;
-	group = fd_file(f)->private_data;
+	group = file->private_data;
 
 	/* create/update an inode mark */
 	ret = inotify_update_watch(group, inode, mask);
@@ -787,16 +789,18 @@ SYSCALL_DEFINE2(inotify_rm_watch, int, fd, __s32, wd)
 {
 	struct fsnotify_group *group;
 	struct inotify_inode_mark *i_mark;
+	struct file *file;
 	CLASS(fd, f)(fd);
 
 	if (fd_empty(f))
 		return -EBADF;
 
 	/* verify that this is indeed an inotify instance */
-	if (unlikely(fd_file(f)->f_op != &inotify_fops))
+	file = verify_file(fd_file(f), &inotify_fops);
+	if (unlikely(!file))
 		return -EINVAL;
 
-	group = fd_file(f)->private_data;
+	group = file->private_data;
 
 	i_mark = inotify_idr_find(group, wd);
 	if (unlikely(!i_mark))

@@ -856,6 +856,7 @@ static int s5k3m3_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int s5k3m3_set_format(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *client_info,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *format)
 {
@@ -882,6 +883,7 @@ static int s5k3m3_set_format(struct v4l2_subdev *sd,
 }
 
 static int s5k3m3_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *client_info,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -920,7 +922,7 @@ static int s5k3m3_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	return s5k3m3_set_format(sd, state, &fmt);
+	return s5k3m3_set_format(sd, NULL, state, &fmt);
 }
 
 static const struct v4l2_subdev_video_ops s5k3m3_video_ops = {
