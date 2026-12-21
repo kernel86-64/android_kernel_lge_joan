@@ -52,6 +52,7 @@ struct sw43402_panel {
 	struct notifier_block pm_nb;
 	bool in_system_suspend;
 	bool self_refresh;
+	bool skip_post_on;
 };
 
 static inline struct sw43402_panel *to_sw43402(struct drm_panel *panel)
@@ -134,23 +135,36 @@ static int sw43402_prepare(struct drm_panel *panel)
 	 */
 	if (ctx->self_refresh) {
 		ctx->self_refresh = false;
+		ctx->skip_post_on = true;
 
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_TEAR_ON);
 
-		ctx->link->mode_flags &= ~MIPI_DSI_MODE_LPM;
 		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 		mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
-		ctx->link->mode_flags |= MIPI_DSI_MODE_LPM;
+		mipi_dsi_msleep(&dsi_ctx, 10);
 
-		mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
-						    MIPI_DSI_COMPRESSION_DSC, 0);
+		mipi_dsi_dcs_set_column_address_multi(&dsi_ctx, 0,
+						      ctx->dsc.pic_width - 1);
+		mipi_dsi_dcs_set_page_address_multi(&dsi_ctx, 0,
+						    ctx->dsc.pic_height - 1);
+
 		return dsi_ctx.accum_err;
 	}
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(sw43402_supplies),
-				    ctx->supplies);
+	ctx->skip_post_on = false;
+
+	/* Downstream lge_mdss_dsi_joan sequences VDDIO -> 2 ms -> VPNL -> 2 ms */
+	ret = regulator_enable(ctx->supplies[0].consumer);
 	if (ret < 0)
 		return ret;
+	usleep_range(2000, 3000);
+
+	ret = regulator_enable(ctx->supplies[1].consumer);
+	if (ret < 0) {
+		regulator_disable(ctx->supplies[0].consumer);
+		return ret;
+	}
+	usleep_range(2000, 3000);
 
 	sw43402_reset(ctx);
 
@@ -207,26 +221,59 @@ static int sw43402_prepare(struct drm_panel *panel)
 				     0x0d, 0x0d, 0x4a, 0x00);
 	mipi_dsi_msleep(&dsi_ctx, 70);
 
-	/* Deliver the PPS out of LPM, then re-enable LPM (as sw43408) */
-	ctx->link->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/*
+	 * Downstream mdss_dsi_panel_dsc_pps_send() transmits DTYPE_PPS (pps_id 0)
+	 * in DSI_LP_MODE with a 10 ms wait and never sends COMPRESSION_MODE (0x07),
+	 * which with pps_selector=0 on LG SW434xx DDICs selects OTP slot 0 instead
+	 * of the uploaded RAM PPS. Initialize full-frame CASET/PASET before kickoff.
+	 */
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
-	ctx->link->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_msleep(&dsi_ctx, 10);
 
-	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
-					    MIPI_DSI_COMPRESSION_DSC, 0);
+	mipi_dsi_dcs_set_column_address_multi(&dsi_ctx, 0,
+					      ctx->dsc.pic_width - 1);
+	mipi_dsi_dcs_set_page_address_multi(&dsi_ctx, 0,
+					    ctx->dsc.pic_height - 1);
 
-	/* post-panel-on: display on */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0xa5, 0x00);
-	mipi_dsi_msleep(&dsi_ctx, 60);
-	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	if (dsi_ctx.accum_err) {
+		gpiod_set_value(ctx->reset_gpio, 1);
+		regulator_disable(ctx->supplies[1].consumer);
+		usleep_range(1000, 1500);
+		regulator_disable(ctx->supplies[0].consumer);
+	}
 
+	return dsi_ctx.accum_err;
+}
+
+static int sw43402_enable(struct drm_panel *panel)
+{
+	struct sw43402_panel *ctx = to_sw43402(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->link };
+
+	if (!ctx->base.prepared)
+		return -EIO;
+
+	if (ctx->skip_post_on) {
+		ctx->skip_post_on = false;
+		return 0;
+	}
+
+	/*
+	 * Continuous HS clock is now active (dsi_mgr_bridge_enable). Send LG's
+	 * HS display-control / dimming setup and post-panel-on (downstream
+	 * defaults post-panel-on-command-state to DSI_HS_MODE) with a locked HS
+	 * clock lane before the first frame transfer, then restore LPM for
+	 * subsequent backlight and unprepare commands.
+	 */
 	sw43402_write_wrctrld(&dsi_ctx, ctx->link);
 	sw43402_bc_dim_init(&dsi_ctx, ctx->link);
 
-	if (dsi_ctx.accum_err)
-		regulator_bulk_disable(ARRAY_SIZE(sw43402_supplies),
-				       ctx->supplies);
+	ctx->link->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0xa5, 0x00);
+	mipi_dsi_msleep(&dsi_ctx, 60);
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	ctx->link->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	return dsi_ctx.accum_err;
 }
@@ -272,7 +319,10 @@ static int sw43402_unprepare(struct drm_panel *panel)
 	mipi_dsi_msleep(&dsi_ctx, 150);
 
 	gpiod_set_value(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(sw43402_supplies), ctx->supplies);
+	regulator_disable(ctx->supplies[1].consumer);
+	usleep_range(1000, 1500);
+	regulator_disable(ctx->supplies[0].consumer);
+	usleep_range(1000, 1500);
 
 	return 0;
 }
@@ -310,6 +360,7 @@ static const struct sw43402_mode_config sw43402_modes[] = {
 			.bits_per_component = 8,
 			.bits_per_pixel = 8 << 4,
 			.block_pred_enable = true,
+			.first_line_bpg_offset = 15,
 		},
 	}, {
 		.mode = {
@@ -337,6 +388,7 @@ static const struct sw43402_mode_config sw43402_modes[] = {
 			.bits_per_component = 8,
 			.bits_per_pixel = 8 << 4,
 			.block_pred_enable = true,
+			.first_line_bpg_offset = 15,
 		},
 	},
 };
@@ -441,8 +493,8 @@ static int sw43402_backlight_update_status(struct backlight_device *bl)
 	if (ctx->in_system_suspend && !brightness)
 		return 0;
 
-	/* No link yet; drm_panel_enable() sends the stored level */
-	if (!ctx->base.prepared)
+	/* No link yet or panel still enabling; drm_panel_enable() sends the stored level */
+	if (!ctx->base.enabled)
 		return 0;
 
 	if (!brightness)
@@ -484,6 +536,7 @@ static int sw43402_backlight_init(struct sw43402_panel *ctx)
 
 static const struct drm_panel_funcs sw43402_funcs = {
 	.prepare = sw43402_prepare,
+	.enable = sw43402_enable,
 	.unprepare = sw43402_unprepare,
 	.get_modes = sw43402_get_modes,
 };
@@ -515,7 +568,7 @@ static int sw43402_probe(struct mipi_dsi_device *dsi)
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
-	dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
+	dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
 
 	/* Keep QHD preferred; the DSI host selects DSC geometry at mode commit. */
 	ctx->dsc = sw43402_modes[0].dsc;

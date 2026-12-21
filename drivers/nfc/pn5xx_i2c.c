@@ -17,6 +17,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_wakeup.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
@@ -39,19 +41,22 @@ struct pn5xx_dev {
 	struct mutex read_lock;
 	wait_queue_head_t read_wq;
 	u8 buf[PN5XX_MAX_BUF];
+	bool powered;
 };
 
 static irqreturn_t pn5xx_irq(int irq, void *data)
 {
 	struct pn5xx_dev *pn = data;
 
+	if (device_may_wakeup(&pn->client->dev))
+		pm_wakeup_event(&pn->client->dev, 500);
 	wake_up_interruptible(&pn->read_wq);
 	return IRQ_HANDLED;
 }
 
 static bool pn5xx_data_ready(struct pn5xx_dev *pn)
 {
-	return gpiod_get_value_cansleep(pn->irq) > 0;
+	return gpiod_get_value(pn->irq) > 0;
 }
 
 static ssize_t pn5xx_read(struct file *filp, char __user *ubuf, size_t count, loff_t *off)
@@ -67,9 +72,15 @@ static ssize_t pn5xx_read(struct file *filp, char __user *ubuf, size_t count, lo
 			ret = -EAGAIN;
 			goto out;
 		}
-		ret = wait_event_interruptible(pn->read_wq, pn5xx_data_ready(pn));
+		ret = wait_event_interruptible(pn->read_wq,
+					       pn5xx_data_ready(pn) ||
+					       !READ_ONCE(pn->powered));
 		if (ret)
 			goto out;
+		if (!pn5xx_data_ready(pn)) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 
 	ret = i2c_master_recv(pn->client, pn->buf, count);
@@ -80,6 +91,16 @@ static ssize_t pn5xx_read(struct file *filp, char __user *ubuf, size_t count, lo
 out:
 	mutex_unlock(&pn->read_lock);
 	return ret;
+}
+
+static __poll_t pn5xx_poll(struct file *filp, poll_table *wait)
+{
+	struct pn5xx_dev *pn = container_of(filp->private_data, struct pn5xx_dev, misc);
+
+	poll_wait(filp, &pn->read_wq, wait);
+	if (pn5xx_data_ready(pn))
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
 }
 
 static ssize_t pn5xx_write(struct file *filp, const char __user *ubuf, size_t count,
@@ -105,16 +126,20 @@ static void pn5xx_set_power(struct pn5xx_dev *pn, unsigned int mode)
 {
 	switch (mode) {
 	case 0:		/* off */
+		WRITE_ONCE(pn->powered, false);
 		gpiod_set_value_cansleep(pn->fw, 0);
 		gpiod_set_value_cansleep(pn->ven, 0);
+		wake_up_interruptible(&pn->read_wq);
 		msleep(60);
 		break;
 	case 1:		/* on, normal mode */
+		WRITE_ONCE(pn->powered, true);
 		gpiod_set_value_cansleep(pn->fw, 0);
 		gpiod_set_value_cansleep(pn->ven, 1);
 		msleep(20);
 		break;
 	case 2:		/* on, firmware download mode */
+		WRITE_ONCE(pn->powered, true);
 		gpiod_set_value_cansleep(pn->ven, 1);
 		msleep(20);
 		gpiod_set_value_cansleep(pn->fw, 1);
@@ -125,6 +150,7 @@ static void pn5xx_set_power(struct pn5xx_dev *pn, unsigned int mode)
 		msleep(20);
 		break;
 	case 3:		/* reset: power cycle */
+		WRITE_ONCE(pn->powered, true);
 		gpiod_set_value_cansleep(pn->ven, 0);
 		msleep(10);
 		gpiod_set_value_cansleep(pn->ven, 1);
@@ -159,6 +185,7 @@ static const struct file_operations pn5xx_fops = {
 	.owner = THIS_MODULE,
 	.read = pn5xx_read,
 	.write = pn5xx_write,
+	.poll = pn5xx_poll,
 	.unlocked_ioctl = pn5xx_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
@@ -192,6 +219,11 @@ static int pn5xx_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot request irq\n");
 
+	/*
+	 * i2c_device_probe()/i2c_device_remove() already call
+	 * device_init_wakeup() and dev_pm_set_wake_irq() for DT wakeup-source.
+	 */
+
 	pn->misc.minor = MISC_DYNAMIC_MINOR;
 	pn->misc.name = "pn54x";
 	pn->misc.fops = &pn5xx_fops;
@@ -208,6 +240,9 @@ static void pn5xx_remove(struct i2c_client *client)
 {
 	struct pn5xx_dev *pn = i2c_get_clientdata(client);
 
+	WRITE_ONCE(pn->powered, false);
+	wake_up_interruptible(&pn->read_wq);
+	devm_free_irq(&client->dev, client->irq, pn);
 	misc_deregister(&pn->misc);
 	gpiod_set_value_cansleep(pn->ven, 0);
 }

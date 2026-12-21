@@ -179,6 +179,9 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 	u16 sample_rate = 0;
 	int ret;
 
+	if (READ_ONCE(smgr->removing))
+		return -ENODEV;
+
 	if (enable) {
 		req.action = SNS_SMGR_BUFFERING_ACTION_ADD;
 
@@ -277,6 +280,9 @@ static void qcom_smgr_buffering_report_handler(struct qmi_handle *hdl,
 	int temp;
 	u8 i, j;
 
+	if (READ_ONCE(smgr->removing))
+		return;
+
 	for (i = 0; i < smgr->sensor_count; ++i) {
 		sensor = &smgr->sensors[i];
 
@@ -359,6 +365,9 @@ static int qcom_smgr_sensor_predisable(struct iio_dev *iio_dev)
 	struct qcom_smgr *smgr = dev_get_drvdata(iio_dev->dev.parent);
 	struct qcom_smgr_iio_priv *priv = iio_priv(iio_dev);
 	struct qcom_smgr_sensor *sensor = priv->sensor;
+
+	if (READ_ONCE(smgr->removing))
+		return 0;
 
 	dev_info(smgr->dev, "disable buffering %02x\n", sensor->id);
 	return qcom_smgr_request_buffering(smgr, sensor, false);
@@ -1008,8 +1017,20 @@ static const struct qrtr_device_id qcom_smgr_qrtr_match[] = {
 };
 MODULE_DEVICE_TABLE(qrtr, qcom_smgr_qrtr_match);
 
+static void qcom_smgr_remove(struct qrtr_device *qdev)
+{
+	struct qcom_smgr *smgr = dev_get_drvdata(&qdev->dev);
+
+	if (smgr) {
+		WRITE_ONCE(smgr->removing, true);
+		devm_release_action(smgr->dev, qcom_smgr_release_qmi,
+				    &smgr->sns_smgr_hdl);
+	}
+}
+
 static struct qrtr_driver qcom_smgr_driver = {
 	.probe = qcom_smgr_probe,
+	.remove = qcom_smgr_remove,
 	.id_table = qcom_smgr_qrtr_match,
 	.driver	= {
 		.name = "qcom_smgr",

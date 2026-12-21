@@ -375,6 +375,18 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
 
+	/*
+	 * When this quirk is set, the HCI_OP_LE_SET_DEFAULT_PHY command is
+	 * skipped during initialization and the controller defaults to 1M PHY.
+	 * This is required for WCN3990 controllers which erroneously claim to
+	 * support it in Read Local Supported Commands but return Unknown HCI
+	 * Command.
+	 *
+	 * This quirk can be set before hci_register_dev is called or
+	 * during the hdev->setup vendor callback.
+	 */
+	HCI_QUIRK_BROKEN_LE_SET_DEFAULT_PHY,
+
 	__HCI_NUM_QUIRKS,
 };
 

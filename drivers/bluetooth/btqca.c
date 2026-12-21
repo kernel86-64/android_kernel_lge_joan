@@ -233,6 +233,8 @@ out:
 	return err;
 }
 
+#define QCA_PRE_SHUTDOWN_TIMEOUT	msecs_to_jiffies(250)
+
 int qca_send_pre_shutdown_cmd(struct hci_dev *hdev)
 {
 	struct sk_buff *skb;
@@ -240,8 +242,13 @@ int qca_send_pre_shutdown_cmd(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "QCA pre shutdown cmd");
 
+	/* hci_dev_close_sync() sets HCI_CMD_DRAIN_WORKQUEUE before calling
+	 * hdev->shutdown(), so hci_cmd_work() does not arm the 2s cmd_timer.
+	 * Bound this wait tightly so a hung controller does not stall close()
+	 * for HCI_INIT_TIMEOUT (10s) and block HAL restart.
+	 */
 	skb = __hci_cmd_sync_ev(hdev, QCA_PRE_SHUTDOWN_CMD, 0,
-				NULL, HCI_EV_CMD_COMPLETE, HCI_INIT_TIMEOUT);
+				NULL, HCI_EV_CMD_COMPLETE, QCA_PRE_SHUTDOWN_TIMEOUT);
 
 	if (IS_ERR(skb)) {
 		err = PTR_ERR(skb);

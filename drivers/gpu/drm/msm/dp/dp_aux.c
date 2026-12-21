@@ -35,6 +35,7 @@ struct msm_dp_aux_private {
 	bool cmd_busy;
 	bool native;
 	bool read;
+	bool oob_hpd_connected;
 	bool no_send_addr;
 	bool no_send_stop;
 	bool initted;
@@ -666,6 +667,14 @@ u32 msm_dp_aux_get_hpd_intr_status(struct drm_dp_aux *msm_dp_aux)
 	return isr & (mask | ~DP_DP_HPD_INT_MASK);
 }
 
+void msm_dp_aux_set_oob_hpd(struct drm_dp_aux *msm_dp_aux, bool connected)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	WRITE_ONCE(aux->oob_hpd_connected, connected);
+}
+
 u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux)
 {
 	struct msm_dp_aux_private *aux =
@@ -675,6 +684,10 @@ u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux)
 	status = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_STATUS);
 	status >>= DP_DP_HPD_STATE_STATUS_BITS_SHIFT;
 	status &= DP_DP_HPD_STATE_STATUS_BITS_MASK;
+
+	if (!status && READ_ONCE(aux->oob_hpd_connected))
+		return DP_DP_HPD_STATE_STATUS_CONNECTED >>
+		       DP_DP_HPD_STATE_STATUS_BITS_SHIFT;
 
 	return status;
 }

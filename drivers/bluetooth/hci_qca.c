@@ -30,6 +30,8 @@
 #include <linux/pwrseq/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/socinfo.h>
 #include <linux/string_choices.h>
 #include <linux/mutex.h>
 #include <linux/unaligned.h>
@@ -80,6 +82,7 @@ enum qca_flags {
 	QCA_BT_OFF,
 	QCA_ROM_FW,
 	QCA_DEBUGFS_CREATED,
+	QCA_RX_RESET,
 };
 
 enum qca_capabilities {
@@ -483,6 +486,13 @@ static void hci_ibs_tx_idle_timeout(struct timer_list *t)
 	spin_lock_irqsave_nested(&qca->hci_ibs_lock,
 				 flags, SINGLE_DEPTH_NESTING);
 
+	if (test_bit(QCA_BT_OFF, &qca->flags) ||
+	    test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
+		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+		return;
+	}
+
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_AWAKE:
 		/* TX_IDLE, go to SLEEP */
@@ -519,7 +529,10 @@ static void hci_ibs_wake_retrans_timeout(struct timer_list *t)
 				 flags, SINGLE_DEPTH_NESTING);
 
 	/* Don't retransmit the HCI_IBS_WAKE_IND when suspending. */
-	if (test_bit(QCA_SUSPENDING, &qca->flags)) {
+	if (test_bit(QCA_SUSPENDING, &qca->flags) ||
+	    test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+	    test_bit(QCA_BT_OFF, &qca->flags) ||
+	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
 		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 		return;
 	}
@@ -571,6 +584,26 @@ static void qca_controller_memdump_timeout(struct work_struct *work)
 	mutex_unlock(&qca->hci_memdump_lock);
 }
 
+static void qca_memdump_cleanup(struct qca_data *qca)
+{
+	cancel_delayed_work_sync(&qca->ctrl_memdump_timeout);
+	cancel_work_sync(&qca->ctrl_memdump_evt);
+	skb_queue_purge(&qca->rx_memdump_q);
+
+	mutex_lock(&qca->hci_memdump_lock);
+	if (test_bit(QCA_MEMDUMP_COLLECTION, &qca->flags) ||
+	    qca->memdump_state == QCA_MEMDUMP_COLLECTING ||
+	    qca->qca_memdump) {
+		if (qca->hu && qca->hu->hdev)
+			hci_devcd_abort(qca->hu->hdev);
+		kfree(qca->qca_memdump);
+		qca->qca_memdump = NULL;
+	}
+	qca->memdump_state = QCA_MEMDUMP_IDLE;
+	clear_and_wake_up_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+	mutex_unlock(&qca->hci_memdump_lock);
+}
+
 
 /* Initialize protocol */
 static int qca_open(struct hci_uart *hu)
@@ -592,7 +625,7 @@ static int qca_open(struct hci_uart *hu)
 	skb_queue_head_init(&qca->rx_memdump_q);
 	spin_lock_init(&qca->hci_ibs_lock);
 	mutex_init(&qca->hci_memdump_lock);
-	qca->workqueue = alloc_ordered_workqueue("qca_wq", 0);
+	qca->workqueue = alloc_ordered_workqueue("qca_wq", WQ_HIGHPRI);
 	if (!qca->workqueue) {
 		BT_ERR("QCA Workqueue not initialized properly");
 		kfree(qca);
@@ -728,9 +761,9 @@ static int qca_close(struct hci_uart *hu)
 
 	serial_clock_vote(HCI_IBS_VOTE_STATS_UPDATE, hu);
 
+	qca_memdump_cleanup(qca);
 	skb_queue_purge(&qca->tx_wait_q);
 	skb_queue_purge(&qca->txq);
-	skb_queue_purge(&qca->rx_memdump_q);
 	/*
 	 * Shut the timers down so they can't be rearmed when
 	 * destroy_workqueue() drains pending work which in turn might try
@@ -1058,6 +1091,7 @@ static void qca_controller_memdump(struct work_struct *work)
 		 */
 		if (qca->memdump_state == QCA_MEMDUMP_TIMEOUT ||
 		    qca->memdump_state == QCA_MEMDUMP_COLLECTED) {
+			kfree_skb(skb);
 			mutex_unlock(&qca->hci_memdump_lock);
 			return;
 		}
@@ -1065,11 +1099,18 @@ static void qca_controller_memdump(struct work_struct *work)
 		if (!qca_memdump) {
 			qca_memdump = kzalloc_obj(*qca_memdump, GFP_ATOMIC);
 			if (!qca_memdump) {
+				kfree_skb(skb);
 				mutex_unlock(&qca->hci_memdump_lock);
 				return;
 			}
 
 			qca->qca_memdump = qca_memdump;
+		}
+
+		if (skb->len < sizeof(struct qca_memdump_event_hdr)) {
+			kfree_skb(skb);
+			mutex_unlock(&qca->hci_memdump_lock);
+			continue;
 		}
 
 		qca->memdump_state = QCA_MEMDUMP_COLLECTING;
@@ -1087,15 +1128,17 @@ static void qca_controller_memdump(struct work_struct *work)
 			 */
 			set_bit(QCA_IBS_DISABLED, &qca->flags);
 			set_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
-			dump = (void *) skb->data;
-			qca_memdump->ram_dump_size = __le32_to_cpu(dump->dump_size);
+			if (skb->len >= sizeof(*dump)) {
+				dump = (void *)skb->data;
+				qca_memdump->ram_dump_size = __le32_to_cpu(dump->dump_size);
+			}
 			if (!(qca_memdump->ram_dump_size)) {
 				bt_dev_err(hu->hdev, "Rx invalid memdump size");
 				kfree(qca_memdump);
 				qca->qca_memdump = NULL;
 				qca->memdump_state = QCA_MEMDUMP_COLLECTED;
 				clear_and_wake_up_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
-				clear_bit(QCA_IBS_DISABLED, &qca->flags);
+				clear_and_wake_up_bit(QCA_IBS_DISABLED, &qca->flags);
 				kfree_skb(skb);
 				mutex_unlock(&qca->hci_memdump_lock);
 				return;
@@ -1116,7 +1159,8 @@ static void qca_controller_memdump(struct work_struct *work)
 				qca->memdump_state = QCA_MEMDUMP_COLLECTED;
 				cancel_delayed_work(&qca->ctrl_memdump_timeout);
 				clear_and_wake_up_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
-				clear_bit(QCA_IBS_DISABLED, &qca->flags);
+				clear_and_wake_up_bit(QCA_IBS_DISABLED, &qca->flags);
+				kfree_skb(skb);
 				mutex_unlock(&qca->hci_memdump_lock);
 				return;
 			}
@@ -1132,6 +1176,7 @@ static void qca_controller_memdump(struct work_struct *work)
 		if (!test_bit(QCA_MEMDUMP_COLLECTION, &qca->flags)) {
 			bt_dev_err(hu->hdev, "QCA: Discarding other packets");
 			kfree(qca_memdump);
+			qca->qca_memdump = NULL;
 			kfree_skb(skb);
 			mutex_unlock(&qca->hci_memdump_lock);
 			return;
@@ -1181,6 +1226,7 @@ static void qca_controller_memdump(struct work_struct *work)
 			bt_dev_err(hu->hdev,
 				   "QCA memdump received no space for packet %d",
 				    qca_memdump->current_seq_no);
+			kfree_skb(skb);
 		}
 
 		if (seq_no == QCA_LAST_SEQUENCE_NUM) {
@@ -1192,8 +1238,11 @@ static void qca_controller_memdump(struct work_struct *work)
 			cancel_delayed_work(&qca->ctrl_memdump_timeout);
 			kfree(qca->qca_memdump);
 			qca->qca_memdump = NULL;
+			qca_memdump = NULL;
 			qca->memdump_state = QCA_MEMDUMP_COLLECTED;
 			clear_and_wake_up_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+			if (!test_bit(QCA_HW_ERROR_EVENT, &qca->flags))
+				hci_reset_dev(hu->hdev);
 		}
 
 		mutex_unlock(&qca->hci_memdump_lock);
@@ -1212,6 +1261,67 @@ static int qca_controller_memdump_event(struct hci_dev *hdev,
 	queue_work(qca->workqueue, &qca->ctrl_memdump_evt);
 
 	return 0;
+}
+
+static void qca_wcn3990_sanitize_event(struct hci_uart *hu,
+				       struct sk_buff *skb)
+{
+	struct hci_event_hdr *hdr;
+	struct hci_ev_cmd_complete *cc;
+	u16 opcode;
+
+	if (qca_soc_type(hu) != QCA_WCN3990)
+		return;
+
+	if (skb->len < sizeof(*hdr) + sizeof(*cc))
+		return;
+
+	hdr = (void *)skb->data;
+	if (hdr->evt != HCI_EV_CMD_COMPLETE)
+		return;
+
+	cc = (void *)(skb->data + sizeof(*hdr));
+	opcode = le16_to_cpu(cc->opcode);
+
+	if (opcode == HCI_OP_READ_LOCAL_COMMANDS &&
+	    skb->len >= sizeof(*hdr) + sizeof(*cc) +
+			sizeof(struct hci_rp_read_local_commands)) {
+		struct hci_rp_read_local_commands *rp =
+			(void *)(skb->data + sizeof(*hdr) + sizeof(*cc));
+
+		if (rp->status)
+			return;
+
+		/*
+		 * WCN3990 crbtfw21 erroneously sets supported command bits for
+		 * LE Set Default PHY (0x2031), LE Extended Advertising /
+		 * Periodic Advertising, LE Set Extended Scan Parameters /
+		 * Enable (0x2041/0x2042), LE Extended Create Connection
+		 * (0x2043), and LE Read Transmit Power (0x204b). Masking them
+		 * here fixes both kernel init and userspace HCI_CHANNEL_USER
+		 * stacks (Android Gabeldorsche), forcing consistent legacy LE
+		 * scanning/advertising/connection commands.
+		 */
+		rp->commands[35] &= ~0x20; /* LE Set Default PHY */
+		rp->commands[36] &= ~0xfe; /* LE Ext Adv (0x2035..0x203b) */
+		rp->commands[37] = 0x00;   /* LE Ext/Per Adv, Ext Scan/Conn */
+		rp->commands[38] = 0x00;   /* LE Per Adv Sync, Read Tx Power */
+	} else if (opcode == HCI_OP_LE_READ_LOCAL_FEATURES &&
+		   skb->len >= sizeof(*hdr) + sizeof(*cc) +
+			       sizeof(struct hci_rp_le_read_local_features)) {
+		struct hci_rp_le_read_local_features *rp =
+			(void *)(skb->data + sizeof(*hdr) + sizeof(*cc));
+
+		if (rp->status)
+			return;
+
+		/*
+		 * Clear LE Extended Advertising and Periodic Advertising so
+		 * userspace stacks (HCI_CHANNEL_USER) do not select extended
+		 * scanning/advertising and poison legacy LE commands.
+		 */
+		rp->features[1] &= ~(HCI_LE_EXT_ADV | HCI_LE_PERIODIC_ADV);
+	}
 }
 
 static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
@@ -1244,9 +1354,21 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	 * received we store dump into a file before closing hci. This
 	 * dump will help in triaging the issues.
 	 */
-	if (skb->data[0] == HCI_EV_VENDOR &&
+	if (skb->len >= sizeof(struct qca_memdump_event_hdr) &&
+	    skb->data[0] == HCI_EV_VENDOR &&
 	    get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE)
 		return qca_controller_memdump_event(hdev, skb);
+
+	/* Record hardware errors here as well: when HCI_USER_CHANNEL is active,
+	 * hci_rx_work() forwards the event to userspace without invoking
+	 * hdev->hw_error().
+	 */
+	if (skb->len >= 1 && skb->data[0] == HCI_EV_HARDWARE_ERROR) {
+		set_bit(QCA_HW_ERROR_EVENT, &qca->flags);
+		set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+	}
+
+	qca_wcn3990_sanitize_event(hu, skb);
 
 	return hci_recv_frame(hdev, skb);
 }
@@ -1288,6 +1410,11 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
+
+	if (test_and_clear_bit(QCA_RX_RESET, &qca->flags)) {
+		kfree_skb(qca->rx_skb);
+		qca->rx_skb = NULL;
+	}
 
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
 				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
@@ -1859,6 +1986,8 @@ static int qca_power_on(struct hci_dev *hdev)
 	if (!hu->serdev)
 		return 0;
 
+	set_bit(QCA_RX_RESET, &qca->flags);
+
 	switch (soc_type) {
 	case QCA_QCA6390:
 	case QCA_WCN3950:
@@ -1913,6 +2042,41 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+static void qca_init_smem_bdaddr(struct hci_dev *hdev)
+{
+#if IS_ENABLED(CONFIG_QCOM_SMEM)
+	struct fwnode_handle *fwnode = dev_fwnode(hdev->dev.parent);
+	const struct socinfo *info;
+	size_t item_size = 0;
+	bdaddr_t prop_ba;
+	u32 serial;
+
+	if (bacmp(&hdev->public_addr, BDADDR_ANY))
+		return;
+
+	if (fwnode_property_read_u8_array(fwnode, "local-bd-address",
+					  (u8 *)&prop_ba, sizeof(prop_ba)) == 0 &&
+	    bacmp(&prop_ba, BDADDR_ANY))
+		return;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID,
+			     &item_size);
+	if (IS_ERR(info) || offsetofend(struct socinfo, serial_num) > item_size)
+		return;
+
+	serial = le32_to_cpu(info->serial_num);
+	if (!serial)
+		return;
+
+	hdev->public_addr.b[5] = 0x02;
+	hdev->public_addr.b[4] = 0x00;
+	hdev->public_addr.b[3] = serial >> 24;
+	hdev->public_addr.b[2] = serial >> 16;
+	hdev->public_addr.b[1] = serial >> 8;
+	hdev->public_addr.b[0] = serial;
+#endif
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -1933,6 +2097,12 @@ static int qca_setup(struct hci_uart *hu)
 	ret = qca_check_speeds(hu);
 	if (ret)
 		return ret;
+
+	/* Assign set_bdaddr up front so recovery/mgmt works even if initial setup fails */
+	if (soc_type == QCA_ROME)
+		hdev->set_bdaddr = qca_set_bdaddr_rome;
+	else
+		hdev->set_bdaddr = qca_set_bdaddr;
 
 	clear_bit(QCA_ROM_FW, &qca->flags);
 	/* Patch downloading has to be done without IBS mode */
@@ -1974,6 +2144,8 @@ static int qca_setup(struct hci_uart *hu)
 	bt_dev_info(hdev, "setting up %s", soc_name);
 
 	qca->memdump_state = QCA_MEMDUMP_IDLE;
+	clear_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+	clear_bit(QCA_HW_ERROR_EVENT, &qca->flags);
 
 retry:
 	ret = qca_power_on(hdev);
@@ -1998,6 +2170,7 @@ retry:
 			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_READ_TRANSMIT_POWER);
 			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
 			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
+			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_SET_DEFAULT_PHY);
 		}
 
 		hci_set_aosp_capable(hdev);
@@ -2043,7 +2216,7 @@ retry:
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name);
 	if (!ret) {
-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		clear_and_wake_up_bit(QCA_IBS_DISABLED, &qca->flags);
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;
@@ -2081,14 +2254,17 @@ out:
 			retries++;
 			goto retry;
 		}
+		if (soc_type != QCA_ROME) {
+			qca_init_smem_bdaddr(hdev);
+			if (bacmp(&hdev->public_addr, BDADDR_ANY))
+				hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+		}
 		return ret;
 	}
 
-	/* Setup bdaddr */
-	if (soc_type == QCA_ROME)
-		hu->hdev->set_bdaddr = qca_set_bdaddr_rome;
-	else
-		hu->hdev->set_bdaddr = qca_set_bdaddr;
+	if (soc_type != QCA_ROME &&
+	    hci_test_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY))
+		qca_init_smem_bdaddr(hdev);
 
 	if (qcadev && qcadev->support_hfp_hw_offload)
 		qca_configure_hfp_offload(hdev);
@@ -2246,13 +2422,25 @@ static void qca_power_off(struct hci_uart *hu)
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
 	qca_flush(hu);
+	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+	qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+
+	timer_delete_sync(&qca->wake_retrans_timer);
+	timer_delete_sync(&qca->tx_idle_timer);
+	cancel_work_sync(&qca->ws_awake_device);
+	cancel_work_sync(&qca->ws_awake_rx);
+	cancel_work_sync(&qca->ws_tx_vote_off);
+	cancel_work_sync(&qca->ws_rx_vote_off);
+	qca_memdump_cleanup(qca);
+
+	wake_up_interruptible(&qca->suspend_wait_q);
 
 	/* Non-serdev device usually is powered by external power
 	 * and don't need additional action in driver for power down
 	 */
 	if (!hu->serdev)
-		return;
+		goto out_flags;
 
 	qcadev = serdev_device_get_drvdata(hu->serdev);
 	power = qcadev->bt_power;
@@ -2277,9 +2465,8 @@ static void qca_power_off(struct hci_uart *hu)
 
 	if (power && power->pwrseq) {
 		pwrseq_disable(power->pwrseq);
-		set_bit(QCA_BT_OFF, &qca->flags);
-		return;
-        }
+		goto out_flags;
+	}
 
 	switch (soc_type) {
 	case QCA_WCN3988:
@@ -2304,7 +2491,12 @@ static void qca_power_off(struct hci_uart *hu)
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
 	}
 
+out_flags:
+	set_bit(QCA_RX_RESET, &qca->flags);
 	set_bit(QCA_BT_OFF, &qca->flags);
+	clear_bit(QCA_SSR_TRIGGERED, &qca->flags);
+	clear_bit(QCA_HW_ERROR_EVENT, &qca->flags);
+	wake_up_bit(&qca->flags, QCA_IBS_DISABLED);
 }
 
 static int qca_hci_shutdown(struct hci_dev *hdev)
@@ -2316,12 +2508,11 @@ static int qca_hci_shutdown(struct hci_dev *hdev)
 	hu->hdev->hw_error = NULL;
 	hu->hdev->reset = NULL;
 
-	timer_delete_sync(&qca->wake_retrans_timer);
-	timer_delete_sync(&qca->tx_idle_timer);
-
 	/* Stop sending shutdown command if soc crashes. */
-	if (soc_type != QCA_ROME
-		&& qca->memdump_state == QCA_MEMDUMP_IDLE) {
+	if (soc_type != QCA_ROME &&
+	    qca->memdump_state == QCA_MEMDUMP_IDLE &&
+	    !test_bit(QCA_SSR_TRIGGERED, &qca->flags) &&
+	    !test_bit(QCA_HW_ERROR_EVENT, &qca->flags)) {
 		qca_send_pre_shutdown_cmd(hdev);
 		usleep_range(8000, 10000);
 	}
@@ -2701,6 +2892,10 @@ static int __maybe_unused qca_suspend(struct device *dev)
 		wait_on_bit_timeout(&qca->flags, QCA_IBS_DISABLED,
 			    TASK_UNINTERRUPTIBLE, wait_timeout);
 
+		if (test_bit(QCA_BT_OFF, &qca->flags) &&
+		    !test_bit(QCA_SSR_TRIGGERED, &qca->flags))
+			return 0;
+
 		if (test_bit(QCA_IBS_DISABLED, &qca->flags)) {
 			bt_dev_err(hu->hdev, "SSR or FW download time out");
 			ret = -ETIMEDOUT;
@@ -2713,6 +2908,18 @@ static int __maybe_unused qca_suspend(struct device *dev)
 
 	spin_lock_irqsave_nested(&qca->hci_ibs_lock,
 				 flags, SINGLE_DEPTH_NESTING);
+
+	if (test_bit(QCA_BT_OFF, &qca->flags) &&
+	    !test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
+		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+		return 0;
+	}
+	if (test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
+		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+		ret = -EBUSY;
+		goto error;
+	}
 
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_WAKING:

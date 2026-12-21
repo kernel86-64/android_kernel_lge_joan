@@ -281,7 +281,7 @@ static __poll_t iio_buffer_poll(struct file *filp,
 	struct iio_dev *indio_dev = ib->indio_dev;
 
 	if (!indio_dev->info || !rb)
-		return 0;
+		return EPOLLERR | EPOLLHUP;
 
 	poll_wait(filp, &rb->pollq, wait);
 

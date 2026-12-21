@@ -1983,10 +1983,13 @@ static int __maybe_unused qmp_usbc_runtime_suspend(struct device *dev)
 {
 	struct qmp_usbc *qmp = dev_get_drvdata(dev);
 
+	mutex_lock(&qmp->phy_mutex);
+
 	dev_vdbg(dev, "Suspending QMP phy, mode:%d\n", qmp->mode);
 
-	if (qmp->owner == QMP_USBC_OWNER_NONE) {
-		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+	if (qmp->owner != QMP_USBC_OWNER_USB) {
+		dev_vdbg(dev, "PHY not owned by USB, bailing out\n");
+		mutex_unlock(&qmp->phy_mutex);
 		return 0;
 	}
 
@@ -1994,6 +1997,8 @@ static int __maybe_unused qmp_usbc_runtime_suspend(struct device *dev)
 
 	clk_disable_unprepare(qmp->pipe_clk);
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+
+	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
 }
@@ -2003,25 +2008,33 @@ static int __maybe_unused qmp_usbc_runtime_resume(struct device *dev)
 	struct qmp_usbc *qmp = dev_get_drvdata(dev);
 	int ret = 0;
 
+	mutex_lock(&qmp->phy_mutex);
+
 	dev_vdbg(dev, "Resuming QMP phy, mode:%d\n", qmp->mode);
 
-	if (qmp->owner == QMP_USBC_OWNER_NONE) {
-		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+	if (qmp->owner != QMP_USBC_OWNER_USB) {
+		dev_vdbg(dev, "PHY not owned by USB, bailing out\n");
+		mutex_unlock(&qmp->phy_mutex);
 		return 0;
 	}
 
 	ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&qmp->phy_mutex);
 		return ret;
+	}
 
 	ret = clk_prepare_enable(qmp->pipe_clk);
 	if (ret) {
 		dev_err(dev, "pipe_clk enable failed, err=%d\n", ret);
 		clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+		mutex_unlock(&qmp->phy_mutex);
 		return ret;
 	}
 
 	qmp_usbc_disable_autonomous_mode(qmp);
+
+	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
 }
@@ -2327,9 +2340,14 @@ static int qmp_usbc_typec_switch_set(struct typec_switch_dev *sw,
 				      enum typec_orientation orientation)
 {
 	struct qmp_usbc *qmp = typec_switch_get_drvdata(sw);
+	int ret;
 
 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
 		return 0;
+
+	ret = pm_runtime_resume_and_get(qmp->dev);
+	if (ret)
+		return ret;
 
 	mutex_lock(&qmp->phy_mutex);
 	qmp->orientation = orientation;
@@ -2340,6 +2358,7 @@ static int qmp_usbc_typec_switch_set(struct typec_switch_dev *sw,
 	}
 
 	mutex_unlock(&qmp->phy_mutex);
+	pm_runtime_put(qmp->dev);
 
 	return 0;
 }
@@ -2355,12 +2374,17 @@ static int qmp_usbc_typec_mux_set(struct typec_mux_dev *mux,
 	dp_alt = state->mode >= TYPEC_STATE_MODAL && state->alt &&
 		 state->alt->svid == USB_TYPEC_DP_SID;
 
+	ret = pm_runtime_resume_and_get(qmp->dev);
+	if (ret)
+		return ret;
+
 	mutex_lock(&qmp->phy_mutex);
 	if (dp_alt != qmp->dp_alt) {
 		qmp->dp_alt = dp_alt;
 		ret = qmp_usbc_update_owner(qmp);
 	}
 	mutex_unlock(&qmp->phy_mutex);
+	pm_runtime_put(qmp->dev);
 
 	return ret;
 }

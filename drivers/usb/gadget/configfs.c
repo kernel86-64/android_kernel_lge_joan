@@ -44,6 +44,7 @@ struct gadget_info {
 	struct config_group webusb_group;
 
 	struct mutex lock;
+	struct mutex udc_lock;
 	struct usb_gadget_strings *gstrings[MAX_USB_STRING_LANGS + 1];
 	struct list_head string_list;
 	struct list_head available_func;
@@ -254,18 +255,26 @@ static ssize_t gadget_dev_desc_UDC_show(struct config_item *item, char *page)
 	return ret;
 }
 
+/* Caller must hold gi->udc_lock and must NOT hold gi->lock. */
 static int unregister_gadget(struct gadget_info *gi)
 {
 	int ret;
 
-	if (!gi->composite.gadget_driver.udc_name)
+	mutex_lock(&gi->lock);
+	if (!gi->composite.gadget_driver.udc_name) {
+		mutex_unlock(&gi->lock);
 		return -ENODEV;
+	}
+	mutex_unlock(&gi->lock);
 
 	ret = usb_gadget_unregister_driver(&gi->composite.gadget_driver);
 	if (ret)
 		return ret;
+
+	mutex_lock(&gi->lock);
 	kfree(gi->composite.gadget_driver.udc_name);
 	gi->composite.gadget_driver.udc_name = NULL;
+	mutex_unlock(&gi->lock);
 	return 0;
 }
 
@@ -285,7 +294,7 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 	if (name[len - 1] == '\n')
 		name[len - 1] = '\0';
 
-	mutex_lock(&gi->lock);
+	mutex_lock(&gi->udc_lock);
 
 	/*
 	 * ANDROID: Not exactly sure why we need this "none", but worried it
@@ -297,22 +306,28 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 			goto err;
 		kfree(name);
 	} else {
+		mutex_lock(&gi->lock);
 		if (gi->composite.gadget_driver.udc_name) {
+			mutex_unlock(&gi->lock);
 			ret = -EBUSY;
 			goto err;
 		}
 		gi->composite.gadget_driver.udc_name = name;
+		mutex_unlock(&gi->lock);
+
 		ret = usb_gadget_register_driver(&gi->composite.gadget_driver);
 		if (ret) {
+			mutex_lock(&gi->lock);
 			gi->composite.gadget_driver.udc_name = NULL;
+			mutex_unlock(&gi->lock);
 			goto err;
 		}
 	}
-	mutex_unlock(&gi->lock);
+	mutex_unlock(&gi->udc_lock);
 	return len;
 err:
 	kfree(name);
-	mutex_unlock(&gi->lock);
+	mutex_unlock(&gi->udc_lock);
 	return ret;
 }
 
@@ -502,9 +517,9 @@ static void config_usb_cfg_unlink(
 	 * force an unbind, the function is available here and then we can
 	 * remove the function.
 	 */
+	mutex_lock(&gi->udc_lock);
+	unregister_gadget(gi);
 	mutex_lock(&gi->lock);
-	if (gi->composite.gadget_driver.udc_name)
-		unregister_gadget(gi);
 	WARN_ON(gi->composite.gadget_driver.udc_name);
 
 	list_for_each_entry(f, &cfg->func_list, list) {
@@ -512,10 +527,12 @@ static void config_usb_cfg_unlink(
 			list_del(&f->list);
 			usb_put_function(f);
 			mutex_unlock(&gi->lock);
+			mutex_unlock(&gi->udc_lock);
 			return;
 		}
 	}
 	mutex_unlock(&gi->lock);
+	mutex_unlock(&gi->udc_lock);
 	WARN(1, "Unable to locate function to unbind\n");
 }
 
@@ -1263,12 +1280,13 @@ static void os_desc_unlink(struct config_item *os_desc_ci,
 	struct gadget_info *gi = os_desc_item_to_gadget_info(os_desc_ci);
 	struct usb_composite_dev *cdev = &gi->cdev;
 
+	mutex_lock(&gi->udc_lock);
+	unregister_gadget(gi);
 	mutex_lock(&gi->lock);
-	if (gi->composite.gadget_driver.udc_name)
-		unregister_gadget(gi);
 	cdev->os_desc_config = NULL;
 	WARN_ON(gi->composite.gadget_driver.udc_name);
 	mutex_unlock(&gi->lock);
+	mutex_unlock(&gi->udc_lock);
 }
 
 static const struct configfs_item_operations os_desc_ops = {
@@ -1699,13 +1717,19 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 	unsigned			i;
 	int				ret;
 
-	/* the gi->lock is hold by the caller */
+	/*
+	 * Acquire gi->lock here so deferred binds triggered asynchronously by
+	 * DRD UDC re-addition (match_existing_only = 0) serialize cleanly with
+	 * configfs stores/links/unlinks. Lock order: udc_lock -> device_lock ->
+	 * gi->lock.
+	 */
+	mutex_lock(&gi->lock);
 	gi->unbind = 0;
 	cdev->gadget = gadget;
 	set_gadget_data(gadget, cdev);
 	ret = composite_dev_prepare(composite, cdev);
 	if (ret)
-		return ret;
+		goto err_prepare;
 	/* and now the gadget bind */
 	ret = -EINVAL;
 
@@ -1823,12 +1847,17 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 	}
 
 	usb_ep_autoconfig_reset(cdev->gadget);
+	mutex_unlock(&gi->lock);
 	return 0;
 
 err_purge_funcs:
 	purge_configs_funcs(gi);
 err_comp_cleanup:
 	composite_dev_cleanup(cdev);
+err_prepare:
+	cdev->gadget = NULL;
+	set_gadget_data(gadget, NULL);
+	mutex_unlock(&gi->lock);
 	return ret;
 }
 
@@ -1838,10 +1867,9 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	struct gadget_info		*gi;
 	unsigned long flags;
 
-	/* the gi->lock is hold by the caller */
-
 	cdev = get_gadget_data(gadget);
 	gi = container_of(cdev, struct gadget_info, cdev);
+	mutex_lock(&gi->lock);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	gi->unbind = 1;
 	spin_unlock_irqrestore(&gi->spinlock, flags);
@@ -1857,6 +1885,7 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	gadget->deactivated = false;
 	set_gadget_data(gadget, NULL);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
+	mutex_unlock(&gi->lock);
 }
 
 static int configfs_composite_setup(struct usb_gadget *gadget,
@@ -1987,7 +2016,7 @@ static const struct usb_gadget_driver configfs_driver_template = {
 	.driver = {
 		.owner          = THIS_MODULE,
 	},
-	.match_existing_only = 1,
+	.match_existing_only = 0,
 };
 
 static struct config_group *gadgets_make(
@@ -2030,6 +2059,7 @@ static struct config_group *gadgets_make(
 
 	spin_lock_init(&gi->spinlock);
 	mutex_init(&gi->lock);
+	mutex_init(&gi->udc_lock);
 	INIT_LIST_HEAD(&gi->string_list);
 	INIT_LIST_HEAD(&gi->available_func);
 
@@ -2099,9 +2129,9 @@ void unregister_gadget_item(struct config_item *item)
 {
 	struct gadget_info *gi = to_gadget_info(item);
 
-	mutex_lock(&gi->lock);
+	mutex_lock(&gi->udc_lock);
 	unregister_gadget(gi);
-	mutex_unlock(&gi->lock);
+	mutex_unlock(&gi->udc_lock);
 }
 EXPORT_SYMBOL_GPL(unregister_gadget_item);
 

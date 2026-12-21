@@ -2444,6 +2444,15 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 	if (!link_train_max_retries)
 		rc = -ETIMEDOUT;
 
+	if (rc == 0) {
+		u64 link_bw = (u64)ctrl->link->link_params.rate *
+			      ctrl->link->link_params.num_lanes * 8;
+		u64 mode_bw = (u64)pixel_rate * panel->msm_dp_mode.bpp;
+
+		if (mode_bw > link_bw)
+			rc = -E2BIG;
+	}
+
 	if (rc == 0) {  /* link train successfully */
 		/*
 		 * do not stop train pattern here
@@ -2458,7 +2467,8 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 		msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
 
 		msm_dp_ctrl_deinitialize_mainlink(ctrl, panel);
-		rc = -ECONNRESET;
+		if (rc != -E2BIG)
+			rc = -ECONNRESET;
 	}
 
 	return rc;
@@ -2626,8 +2636,10 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
 
 	ret = msm_dp_ctrl_wait4video_ready(ctrl);
-	if (ret)
+	if (ret) {
+		msm_dp_ctrl_off_pixel_clk(&ctrl->msm_dp_ctrl);
 		return ret;
+	}
 
 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
 	drm_dbg_dp(ctrl->drm_dev,

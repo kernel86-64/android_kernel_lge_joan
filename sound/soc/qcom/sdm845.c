@@ -52,7 +52,7 @@ struct sdm845_snd_data {
 static struct snd_soc_jack_pin sdm845_jack_pins[] = {
 	{
 		.pin = "Headphone Jack",
-		.mask = SND_JACK_HEADPHONE,
+		.mask = SND_JACK_HEADPHONE | SND_JACK_LINEOUT,
 	},
 	{
 		.pin = "Headset Mic",
@@ -272,6 +272,7 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		rval = snd_soc_card_jack_new_pins(card, "Headset Jack",
 						  SND_JACK_HEADSET |
 						  SND_JACK_HEADPHONE |
+						  SND_JACK_LINEOUT |
 						  SND_JACK_BTN_0 | SND_JACK_BTN_1 |
 						  SND_JACK_BTN_2 | SND_JACK_BTN_3,
 						  &pdata->jack,
@@ -370,6 +371,50 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static void sdm845_dai_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_card *card = rtd->card;
+	struct sdm845_snd_data *pdata = snd_soc_card_get_drvdata(card);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	int i;
+
+	switch (cpu_dai->id) {
+	case PRIMARY_MI2S_RX:
+		codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+		snd_soc_component_set_jack(codec_dai->component, NULL, NULL);
+		break;
+	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+		if (!rtd->dai_link->no_pcm)
+			break;
+		for_each_rtd_codec_dais(rtd, i, codec_dai)
+			snd_soc_component_set_jack(codec_dai->component, NULL, NULL);
+		pdata->slim_port_setup = false;
+		break;
+	case SLIMBUS_7_RX...SLIMBUS_8_TX:
+		if (rtd->dai_link->no_pcm)
+			pdata->wcn_port_setup = false;
+		break;
+	default:
+		break;
+	}
+}
+
+static int sdm845_card_remove(struct snd_soc_card *card)
+{
+	struct sdm845_snd_data *pdata = snd_soc_card_get_drvdata(card);
+
+	memset(&pdata->jack, 0, sizeof(pdata->jack));
+	pdata->jack_setup = false;
+	pdata->slim_port_setup = false;
+	pdata->wcn_port_setup = false;
+	pdata->pri_mi2s_clk_count = 0;
+	pdata->sec_mi2s_clk_count = 0;
+	pdata->quat_mi2s_clk_count = 0;
+	pdata->quat_tdm_clk_count = 0;
+	return 0;
+}
+
 
 static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 {
@@ -411,13 +456,26 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
 		break;
 	case QUATERNARY_MI2S_RX:
+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
 		if (++(data->quat_mi2s_clk_count) == 1) {
-			snd_soc_dai_set_sysclk(cpu_dai,
+			unsigned int bclk = data->quat_mi2s_24bit ?
+					    MI2S_BCLK_RATE_32 : MI2S_BCLK_RATE;
+			ret = snd_soc_dai_set_sysclk(cpu_dai,
 				Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
-				data->quat_mi2s_24bit ? MI2S_BCLK_RATE_32 : MI2S_BCLK_RATE,
-				SNDRV_PCM_STREAM_PLAYBACK);
+				bclk, SNDRV_PCM_STREAM_PLAYBACK);
+			if (ret)
+				dev_err(card->dev,
+					"quat MI2S set_sysclk %u Hz failed: %d\n",
+					bclk, ret);
 		}
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
+		ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
+		if (ret && ret != -ENOTSUPP)
+			dev_err(card->dev, "quat MI2S cpu set_fmt failed: %d\n",
+				ret);
+		ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		if (ret && ret != -ENOTSUPP)
+			dev_err(card->dev, "quat MI2S codec set_fmt failed: %d\n",
+				ret);
 		break;
 
 	case TERTIARY_MI2S_RX:
@@ -753,6 +811,7 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
 		}
 		link->init = sdm845_dai_init;
+		link->exit = sdm845_dai_exit;
 	}
 }
 
@@ -779,6 +838,7 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	card->num_controls = ARRAY_SIZE(sdm845_snd_controls);
 	card->dev = dev;
 	card->owner = THIS_MODULE;
+	card->remove = sdm845_card_remove;
 	dev_set_drvdata(dev, card);
 	ret = qcom_snd_parse_of(card);
 	if (ret)

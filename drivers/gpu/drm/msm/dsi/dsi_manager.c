@@ -319,6 +319,49 @@ host_en_fail:
 	dsi_mgr_bridge_power_off(bridge);
 }
 
+static int dsi_mgr_acquire_link(struct msm_dsi *msm_dsi);
+static void dsi_mgr_release_link(struct msm_dsi *msm_dsi);
+
+static void dsi_mgr_bridge_enable(struct drm_bridge *bridge,
+				  struct drm_atomic_commit *commit)
+{
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	bool is_bonded_dsi = IS_BONDED_DSI();
+
+	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+		return;
+
+	msm_dsi_host_set_continuous_clk(msm_dsi->host, msm_dsi->phy, true);
+	if (is_bonded_dsi && msm_dsi1)
+		msm_dsi_host_set_continuous_clk(msm_dsi1->host,
+						msm_dsi1->phy, true);
+}
+
+static void dsi_mgr_bridge_disable(struct drm_bridge *bridge,
+				   struct drm_atomic_commit *commit)
+{
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	bool is_bonded_dsi = IS_BONDED_DSI();
+	int ret;
+
+	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+		return;
+
+	ret = dsi_mgr_acquire_link(msm_dsi);
+
+	if (is_bonded_dsi && msm_dsi1)
+		msm_dsi_host_set_continuous_clk(msm_dsi1->host,
+						msm_dsi1->phy, false);
+	msm_dsi_host_set_continuous_clk(msm_dsi->host, msm_dsi->phy, false);
+
+	if (!ret)
+		dsi_mgr_release_link(msm_dsi);
+}
+
 void msm_dsi_manager_tpg_enable(void)
 {
 	struct msm_dsi *m_dsi = dsi_mgr_get_dsi(DSI_0);
@@ -452,6 +495,8 @@ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
 	.attach = dsi_mgr_bridge_attach,
 	.atomic_pre_enable = dsi_mgr_bridge_pre_enable,
+	.atomic_enable = dsi_mgr_bridge_enable,
+	.atomic_disable = dsi_mgr_bridge_disable,
 	.atomic_post_disable = dsi_mgr_bridge_post_disable,
 	.mode_set = dsi_mgr_bridge_mode_set,
 	.mode_valid = dsi_mgr_bridge_mode_valid,

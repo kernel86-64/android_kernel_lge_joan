@@ -80,6 +80,7 @@
 #define TFA9872_SYS_CONTROL0		0x00
 #define TFA9872_SYS_CONTROL0_PWDN	0
 #define TFA9872_SYS_CONTROL0_I2CR	1	/* I2C reset - auto clear */
+#define TFA9872_SYS_CONTROL0_DCA	4	/* activate DC-to-DC boost converter */
 #define TFA9872_SYS_CONTROL1		0x01
 #define TFA9872_SYS_CONTROL1_MANSCONF	2	/* "I2C configured", starts the PLL */
 #define TFA9872_AUDIO_CONTROL		0x02
@@ -318,8 +319,10 @@ static int tfa9872_amp_kick(struct tfa989x *tfa989x)
 {
 	int ret;
 
-	ret = regmap_clear_bits(tfa989x->regmap, TFA9872_SYS_CONTROL0,
-				BIT(TFA9872_SYS_CONTROL0_PWDN));
+	ret = regmap_update_bits(tfa989x->regmap, TFA9872_SYS_CONTROL0,
+				 BIT(TFA9872_SYS_CONTROL0_PWDN) |
+				 BIT(TFA9872_SYS_CONTROL0_DCA),
+				 BIT(TFA9872_SYS_CONTROL0_DCA));
 	if (ret)
 		return ret;
 
@@ -399,8 +402,10 @@ static int tfa9872_amp_stop(struct tfa989x *tfa989x)
 
 	mutex_lock(&tfa989x->start_lock);
 	tfa989x->amp_wanted = false;
-	ret = regmap_set_bits(tfa989x->regmap, TFA9872_SYS_CONTROL0,
-			      BIT(TFA9872_SYS_CONTROL0_PWDN));
+	ret = regmap_update_bits(tfa989x->regmap, TFA9872_SYS_CONTROL0,
+				 BIT(TFA9872_SYS_CONTROL0_PWDN) |
+				 BIT(TFA9872_SYS_CONTROL0_DCA),
+				 BIT(TFA9872_SYS_CONTROL0_PWDN));
 	mutex_unlock(&tfa989x->start_lock);
 
 	return ret;
@@ -566,14 +571,14 @@ static const struct reg_sequence tfa9872_reg_init[] = {
 	{ 0x23, 0x0001 },
 	{ 0x51, 0x0000 },
 	{ 0x52, 0x5a1c },
-	{ 0x61, 0x0198 },
+	{ 0x61, 0x019a },
 	{ 0x63, 0x0a9a },
 	{ 0x65, 0x0a82 },
 	{ 0x6f, 0x01e3 },
-	{ 0x70, 0x06fd },
+	{ 0x70, 0x06e5 },
 	{ 0x71, 0x307e },
-	{ 0x74, 0xcc84 },
-	{ 0x75, 0x1132 },
+	{ 0x74, 0xcc74 },
+	{ 0x75, 0x112a },
 	{ 0x82, 0x01ed },
 	{ 0x83, 0x001a },
 };

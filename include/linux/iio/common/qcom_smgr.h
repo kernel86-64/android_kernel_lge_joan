@@ -86,6 +86,7 @@ struct qcom_smgr {
 
 	u8 sensor_count;
 	struct qcom_smgr_sensor *sensors;
+	bool removing;
 };
 
 #endif /* __QCOM_SMGR_H__ */

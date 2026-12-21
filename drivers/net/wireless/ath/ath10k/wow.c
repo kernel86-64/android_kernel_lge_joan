@@ -461,13 +461,36 @@ static int ath10k_wow_nlo_cleanup(struct ath10k *ar)
 	return 0;
 }
 
+static int ath10k_wow_set_keepalive(struct ath10k *ar,
+				    enum wmi_sta_keepalive_method method,
+				    u32 interval)
+{
+	struct ath10k_vif *arvif;
+	int ret;
+
+	lockdep_assert_held(&ar->conf_mutex);
+
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up)
+			continue;
+
+		ret = ath10k_mac_vif_set_keepalive(arvif, method, interval);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int ath10k_wow_enable(struct ath10k *ar)
 {
 	int ret;
 
 	lockdep_assert_held(&ar->conf_mutex);
 
+	WRITE_ONCE(ar->wow.suspend_nack, false);
 	reinit_completion(&ar->target_suspend);
+	reinit_completion(&ar->wow.wakeup_completed);
 
 	ret = ath10k_wmi_wow_enable(ar);
 	if (ret) {
@@ -481,6 +504,11 @@ static int ath10k_wow_enable(struct ath10k *ar)
 		return -ETIMEDOUT;
 	}
 
+	if (READ_ONCE(ar->wow.suspend_nack)) {
+		ath10k_dbg(ar, ATH10K_DBG_WMI, "target nacked wow suspend\n");
+		return -EBUSY;
+	}
+
 	return 0;
 }
 
@@ -490,7 +518,16 @@ static int ath10k_wow_wakeup(struct ath10k *ar)
 
 	lockdep_assert_held(&ar->conf_mutex);
 
-	reinit_completion(&ar->wow.wakeup_completed);
+	/* On target-initiated wakeups (e.g. incoming packet over WLAN_CE_2),
+	 * WCN3990 exits WoW and delivers WMI_TLV_WOW_WAKEUP_HOST_EVENTID as
+	 * soon as IRQs resume, before ath10k_wow_op_resume() runs. Do not
+	 * wipe that completion or send a redundant host wakeup indication.
+	 */
+	if (try_wait_for_completion(&ar->wow.wakeup_completed)) {
+		ath10k_dbg(ar, ATH10K_DBG_WMI,
+			   "wow already woken up by target\n");
+		return 0;
+	}
 
 	ret = ath10k_wmi_wow_host_wakeup_ind(ar);
 	if (ret) {
@@ -536,6 +573,14 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 		goto cleanup;
 	}
 
+	ret = ath10k_wow_set_keepalive(ar,
+				       WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+				       WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
+	if (ret) {
+		ath10k_warn(ar, "failed to enable wow keepalive: %d\n", ret);
+		goto cleanup;
+	}
+
 	ath10k_mac_wait_tx_complete(ar);
 
 	if (test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
@@ -544,7 +589,8 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	ret = ath10k_wow_enable(ar);
 	if (ret) {
-		ath10k_warn(ar, "failed to start wow: %d\n", ret);
+		if (ret != -EBUSY)
+			ath10k_warn(ar, "failed to start wow: %d\n", ret);
 		goto cleanup;
 	}
 
@@ -560,10 +606,15 @@ wakeup:
 	ath10k_wow_wakeup(ar);
 
 cleanup:
+	ath10k_wow_set_keepalive(ar,
+				 WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+				 WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
 	ath10k_wow_cleanup(ar);
 
 exit:
 	mutex_unlock(&ar->conf_mutex);
+	if (ret == -EBUSY)
+		return -EBUSY;
 	return ret ? 1 : 0;
 }
 
@@ -605,8 +656,16 @@ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
 	}
 
 	ret = ath10k_wow_nlo_cleanup(ar);
-	if (ret)
+	if (ret) {
 		ath10k_warn(ar, "failed to cleanup nlo: %d\n", ret);
+		goto exit;
+	}
+
+	ret = ath10k_wow_set_keepalive(ar,
+				       WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+				       WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+	if (ret)
+		ath10k_warn(ar, "failed to disable wow keepalive: %d\n", ret);
 
 exit:
 	if (ret) {

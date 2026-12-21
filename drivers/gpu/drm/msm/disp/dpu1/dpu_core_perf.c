@@ -15,6 +15,7 @@
 #include "dpu_kms.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
+#include "dpu_encoder.h"
 #include "dpu_core_perf.h"
 
 /**
@@ -65,7 +66,9 @@ void dpu_core_perf_crtc_calc(struct drm_crtc_state *state)
 	struct dpu_core_perf_params *perf = &to_dpu_crtc_state(state)->new_perf;
 	const struct drm_display_mode *mode = &state->adjusted_mode;
 	const struct drm_plane_state *plane_state;
+	struct drm_encoder *drm_enc;
 	struct drm_plane *plane;
+	bool is_cmd_mode = false;
 	u64 bw = 0;
 	u64 clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
 
@@ -74,12 +77,20 @@ void dpu_core_perf_crtc_calc(struct drm_crtc_state *state)
 			dpu_plane_calc_perf(plane_state, mode, &bw, &clk);
 	}
 
+	drm_for_each_encoder_mask(drm_enc, state->crtc->dev, state->encoder_mask) {
+		if (dpu_encoder_get_intf_mode(drm_enc) == INTF_MODE_CMD)
+			is_cmd_mode = true;
+	}
+
 	if (cfg->bw_inefficiency_factor)
 		bw = div_u64(bw * cfg->bw_inefficiency_factor, 100);
 
 	perf->bw_ctl = bw;
 	perf->max_per_pipe_ib = cfg->min_dram_ib;
-	perf->core_clk_rate = dpu_core_perf_adjusted_mode_clk(clk, cfg);
+	if (is_cmd_mode && cfg->clk_inefficiency_factor < 200)
+		perf->core_clk_rate = div_u64(clk * 200, 100);
+	else
+		perf->core_clk_rate = dpu_core_perf_adjusted_mode_clk(clk, cfg);
 	DRM_DEBUG_ATOMIC("crtc=%d clk_rate=%llu core_ib=%u core_ab=%llu\n",
 			 state->crtc->base.id, perf->core_clk_rate,
 			 perf->max_per_pipe_ib, DIV_ROUND_UP_ULL(bw, 1000));

@@ -108,6 +108,7 @@ struct q6voice_svc {
 	u32 opcode;
 	u32 token;
 	bool resp_received;
+	bool abort;
 	u32 status;
 	u16 resp_port;
 
@@ -159,6 +160,7 @@ static int q6voice_probe_svc(struct apr_device *adev, struct q6voice_svc *svc)
 
 	init_waitqueue_head(&svc->wait);
 	svc->handle = 0;
+	svc->abort = false;
 	svc->adev = adev;
 	dev_set_drvdata(&adev->dev, svc);
 
@@ -167,6 +169,9 @@ static int q6voice_probe_svc(struct apr_device *adev, struct q6voice_svc *svc)
 
 static void q6voice_remove_svc(struct q6voice_svc *svc)
 {
+	WRITE_ONCE(svc->abort, true);
+	wake_up(&svc->wait);
+
 	guard(mutex)(&q6voice_lock);
 
 	svc->adev = NULL;
@@ -212,7 +217,7 @@ static int q6voice_cmd(struct q6voice_svc *svc, u32 opcode, u16 dest,
 
 	lockdep_assert_held(&q6voice_lock);
 
-	if (!svc->adev)
+	if (!svc->adev || READ_ONCE(svc->abort))
 		return -ENODEV;
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
@@ -240,8 +245,11 @@ static int q6voice_cmd(struct q6voice_svc *svc, u32 opcode, u16 dest,
 		return ret;
 	}
 
-	ret = wait_event_timeout(svc->wait, svc->resp_received,
+	ret = wait_event_timeout(svc->wait,
+				 svc->resp_received || READ_ONCE(svc->abort),
 				 msecs_to_jiffies(Q6VOICE_TIMEOUT_MS));
+	if (READ_ONCE(svc->abort))
+		return -ENODEV;
 	if (!ret) {
 		dev_err(&svc->adev->dev, "timeout waiting for %#x\n", opcode);
 		return -ETIMEDOUT;
@@ -331,13 +339,23 @@ static int q6voice_build_session(const char *name)
 
 	ret = q6voice_cmd(&q6voice_cvp, VSS_IVOCPROC_CMD_ENABLE,
 			  q6voice_cvp.handle, NULL, 0);
-	if (ret)
+	if (ret) {
+		q6voice_cmd(&q6voice_cvp, APRV2_IBASIC_CMD_DESTROY_SESSION,
+			    q6voice_cvp.handle, NULL, 0);
+		q6voice_cvp.handle = 0;
 		return ret;
+	}
 
 	ret = q6voice_attach(&q6voice_mvm, VSS_IMVM_CMD_ATTACH_VOCPROC,
 			     q6voice_mvm.handle, q6voice_cvp.handle);
-	if (ret)
+	if (ret) {
+		q6voice_cmd(&q6voice_cvp, VSS_IVOCPROC_CMD_DISABLE,
+			    q6voice_cvp.handle, NULL, 0);
+		q6voice_cmd(&q6voice_cvp, APRV2_IBASIC_CMD_DESTROY_SESSION,
+			    q6voice_cvp.handle, NULL, 0);
+		q6voice_cvp.handle = 0;
 		return ret;
+	}
 
 	ret = q6voice_cmd(&q6voice_mvm, VSS_IMVM_CMD_START_VOICE,
 			  q6voice_mvm.handle, NULL, 0);
@@ -370,6 +388,8 @@ static int q6voice_stop_voice(void)
 				  q6voice_mvm.handle, NULL, 0);
 		if (ret)
 			err = ret;
+		if (ret == -ETIMEDOUT || ret == -ENODEV)
+			goto reset_handles;
 	}
 
 	if (q6voice_mvm.handle && q6voice_cvp.handle) {
@@ -377,6 +397,8 @@ static int q6voice_stop_voice(void)
 				     q6voice_mvm.handle, q6voice_cvp.handle);
 		if (ret)
 			err = ret;
+		if (ret == -ETIMEDOUT || ret == -ENODEV)
+			goto reset_handles;
 	}
 
 	if (q6voice_cvp.handle) {
@@ -384,13 +406,13 @@ static int q6voice_stop_voice(void)
 				  q6voice_cvp.handle, NULL, 0);
 		if (ret)
 			err = ret;
+		if (ret == -ETIMEDOUT || ret == -ENODEV)
+			goto reset_handles;
 
 		ret = q6voice_cmd(&q6voice_cvp, APRV2_IBASIC_CMD_DESTROY_SESSION,
 				  q6voice_cvp.handle, NULL, 0);
 		if (ret)
 			err = ret;
-		else
-			q6voice_cvp.handle = 0;
 	}
 
 	if (q6voice_mvm.handle) {
@@ -398,10 +420,11 @@ static int q6voice_stop_voice(void)
 				  q6voice_mvm.handle, NULL, 0);
 		if (ret)
 			err = ret;
-		else
-			q6voice_mvm.handle = 0;
 	}
 
+reset_handles:
+	q6voice_cvp.handle = 0;
+	q6voice_mvm.handle = 0;
 	q6voice_session_up = false;
 
 	dev_info(&q6voice_mvm.adev->dev, "voice session torn down%s\n",
@@ -463,13 +486,23 @@ static int q6voice_rebuild_vocproc(void)
 
 	ret = q6voice_cmd(&q6voice_cvp, VSS_IVOCPROC_CMD_ENABLE,
 			  q6voice_cvp.handle, NULL, 0);
-	if (ret)
+	if (ret) {
+		q6voice_cmd(&q6voice_cvp, APRV2_IBASIC_CMD_DESTROY_SESSION,
+			    q6voice_cvp.handle, NULL, 0);
+		q6voice_cvp.handle = 0;
 		return ret;
+	}
 
 	ret = q6voice_attach(&q6voice_mvm, VSS_IMVM_CMD_ATTACH_VOCPROC,
 			     q6voice_mvm.handle, q6voice_cvp.handle);
-	if (ret)
+	if (ret) {
+		q6voice_cmd(&q6voice_cvp, VSS_IVOCPROC_CMD_DISABLE,
+			    q6voice_cvp.handle, NULL, 0);
+		q6voice_cmd(&q6voice_cvp, APRV2_IBASIC_CMD_DESTROY_SESSION,
+			    q6voice_cvp.handle, NULL, 0);
+		q6voice_cvp.handle = 0;
 		return ret;
+	}
 
 	dev_info(&q6voice_mvm.adev->dev,
 		 "voice vocproc switched (rx=%#x tx=%#x)\n", rx_port, tx_port);

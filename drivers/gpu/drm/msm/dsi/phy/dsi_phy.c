@@ -267,12 +267,13 @@ int msm_dsi_dphy_timing_calc_v3(struct msm_dsi_dphy_timing *timing,
 	const unsigned long esc_rate = clk_req->escclk_rate;
 	s32 ui, ui_x8;
 	s32 tmax, tmin;
-	s32 pcnt0 = 50;
-	s32 pcnt1 = 50;
-	s32 pcnt2 = 10;
-	s32 pcnt3 = 30;
-	s32 pcnt4 = 10;
-	s32 pcnt5 = 2;
+	/* Downstream PHY v3 (10nm / MSM8998) uses 0% timing buffers */
+	s32 pcnt0 = 0;
+	s32 pcnt1 = 0;
+	s32 pcnt2 = 0;
+	s32 pcnt3 = 0;
+	s32 pcnt4 = 0;
+	s32 pcnt5 = 0;
 	s32 coeff = 1000; /* Precision, should avoid overflow */
 	s32 hb_en, hb_en_ckln;
 	s32 temp;

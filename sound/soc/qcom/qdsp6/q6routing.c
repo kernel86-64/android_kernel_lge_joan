@@ -456,6 +456,9 @@ static struct session_data *get_session_from_id(struct msm_routing_data *data,
 {
 	int i;
 
+	if (!data)
+		return NULL;
+
 	for (i = 0; i < MAX_SESSIONS; i++) {
 		if (fedai_id == data->sessions[i].fedai_id)
 			return &data->sessions[i];
@@ -1208,15 +1211,22 @@ static const struct snd_soc_component_driver msm_soc_routing_component = {
 static int q6pcm_routing_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct msm_routing_data *data;
+	int i;
 
-	routing_data = kzalloc_obj(*routing_data);
-	if (!routing_data)
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
 
-	routing_data->dev = dev;
+	data->dev = dev;
+	for (i = 0; i < MAX_SESSIONS; i++) {
+		data->sessions[i].port_id = -1;
+		data->sessions[i].fedai_id = -1;
+	}
 
-	mutex_init(&routing_data->lock);
-	dev_set_drvdata(dev, routing_data);
+	mutex_init(&data->lock);
+	dev_set_drvdata(dev, data);
+	routing_data = data;
 
 	return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
 					  NULL, 0);
@@ -1224,7 +1234,6 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 
 static void q6pcm_routing_remove(struct platform_device *pdev)
 {
-	kfree(routing_data);
 	routing_data = NULL;
 }
 

@@ -16,6 +16,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/workqueue.h>
 
@@ -39,6 +40,7 @@
 struct dw7800 {
 	struct i2c_client *client;
 	struct input_dev *input;
+	struct workqueue_struct *wq;
 	struct work_struct work;
 	unsigned int magnitude;		/* 0..0xffff, 0 = stop */
 	unsigned int phase;
@@ -111,8 +113,12 @@ static void dw7800_work(struct work_struct *work)
 				  DW7800_SAMPLE_RATE;
 	s8 samples[DW7800_PACKET];
 	unsigned int mag, i;
+	ktime_t next = ktime_get();
 
+	dw->phase = 0;
 	while ((mag = READ_ONCE(dw->magnitude))) {
+		s64 sleep_us;
+
 		for (i = 0; i < DW7800_PACKET; i++) {
 			samples[i] = dw7800_sine(dw->phase / 1000) *
 				     (int)mag / 0xffff;
@@ -125,7 +131,12 @@ static void dw7800_work(struct work_struct *work)
 			break;
 		}
 
-		usleep_range(4500, 5000);
+		next = ktime_add_us(next, 5000);
+		sleep_us = ktime_us_delta(next, ktime_get());
+		if (sleep_us > 200)
+			usleep_range(max_t(s64, sleep_us - 300, 100), sleep_us);
+		else if (sleep_us < -5000)
+			next = ktime_get();
 	}
 }
 
@@ -138,7 +149,7 @@ static int dw7800_play(struct input_dev *input, void *data,
 
 	WRITE_ONCE(dw->magnitude, mag);
 	if (mag)
-		schedule_work(&dw->work);
+		queue_work(dw->wq, &dw->work);
 
 	return 0;
 }
@@ -169,6 +180,11 @@ static void dw7800_close(struct input_dev *input)
 	cancel_work_sync(&dw->work);
 }
 
+static void dw7800_destroy_wq(void *data)
+{
+	destroy_workqueue(data);
+}
+
 static int dw7800_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -180,16 +196,24 @@ static int dw7800_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	dw->client = client;
+	dw->wq = alloc_workqueue("dw7800-haptics", WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (!dw->wq)
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(dev, dw7800_destroy_wq, dw->wq);
+	if (ret)
+		return ret;
+
 	INIT_WORK(&dw->work, dw7800_work);
 	i2c_set_clientdata(client, dw);
 
 	ret = i2c_smbus_read_byte_data(client, DW7800_INFO);
 	if (ret < 0)
-		return dev_err_probe(dev, ret, "no DW7800 found\n");
+		return dev_err_probe(dev, ret, "failed to probe DW7800\n");
 
 	ret = dw7800_power_on(dw);
 	if (ret)
-		return dev_err_probe(dev, ret, "failed to initialise\n");
+		return dev_err_probe(dev, ret, "failed to probe DW7800\n");
 
 	dw->input = devm_input_allocate_device(dev);
 	if (!dw->input)

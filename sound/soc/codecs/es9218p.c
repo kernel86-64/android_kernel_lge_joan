@@ -35,7 +35,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -91,6 +93,9 @@
 #define ES9218P_OVERRIDE_EN		BIT(7)
 
 #define ES9218P_CP_OVERRIDE		0x2f	/* "register 47" */
+#define ES9218P_SEL3V3_CPH		BIT(0)	/* HiFi2 3.3V charge pump switch */
+#define ES9218P_ENSM_PS			BIT(1)	/* HiFi2 strong mode power switch */
+#define ES9218P_SEL3V3_PS		BIT(2)	/* HiFi2 3.3V amplifier supply switch */
 #define ES9218P_CPL_WEAK		BIT(3)
 #define ES9218P_CPL_STRONG		BIT(4)
 #define ES9218P_ENCP_OE			BIT(5)
@@ -150,6 +155,7 @@ static const u8 es9218p_thd_comp[][2][4] = {
 };
 
 struct es9218p_priv {
+	struct mutex lock;
 	struct regmap *regmap;
 	bool internal_ldo;
 	bool amp_on;
@@ -160,20 +166,36 @@ struct es9218p_priv {
 	struct gpio_desc *hph_sw_gpio;
 	unsigned int mode;	/* what userspace selected */
 	bool dac_on;		/* a stream is powering the DAC */
+	bool user_unmuted;	/* Headphone Playback Switch state */
 };
 
 static const struct reg_default es9218p_reg_defaults[] = {
-	{ ES9218P_SYSTEM_REG,		0x00 },
 	{ ES9218P_INPUT_SELECT,		0x8c },
-	{ ES9218P_ANALOG_VOL_CTRL,	0x40 },
 	{ ES9218P_VOL1_CTRL,		0x50 },
 	{ ES9218P_VOL2_CTRL,		0x50 },
 };
 
 static bool es9218p_volatile_reg(struct device *dev, unsigned int reg)
 {
-	/* status and chip-id space is read-only/volatile */
-	return reg >= ES9218P_CHIP_ID;
+	/*
+	 * Keep soft-reset and analog/amp power-sequencing registers volatile
+	 * so regcache_sync() only replays audio config (format, filter,
+	 * digital volume, THD) and never overwrites amp overrides with stale
+	 * power-down values.
+	 */
+	switch (reg) {
+	case ES9218P_SYSTEM_REG:
+	case ES9218P_ANALOG_VOL_CTRL:
+	case ES9218P_AMP_CONFIG:
+	case ES9218P_ANALOG_OVERRIDE:
+	case ES9218P_DIGITAL_OVERRIDE:
+	case ES9218P_CP_OVERRIDE:
+	case ES9218P_HPA_CTRL:
+		return true;
+	default:
+		/* status and chip-id space is read-only/volatile */
+		return reg >= ES9218P_CHIP_ID;
+	}
 }
 
 static const struct regmap_config es9218p_regmap_config = {
@@ -222,7 +244,10 @@ static const DECLARE_TLV_DB_SCALE(es9218p_vol_tlv, -12750, 50, 1);
  * replays: a mode that holds RESET_N low clears the register map, so restoring
  * the pins alone does not restore the part.
  */
+static void es9218p_wake_from_reset(struct es9218p_priv *es9218p, int hph_sw);
+static int es9218p_restore_regs(struct es9218p_priv *es9218p);
 static int es9218p_restore_after_reset(struct es9218p_priv *es9218p);
+static int es9218p_amp_power_down(struct es9218p_priv *es9218p);
 
 enum es9218p_mode {
 	ES9218P_MODE_HIFI = 0,
@@ -275,8 +300,11 @@ static int es9218p_mode_put(struct snd_kcontrol *kcontrol,
 	if (!es9218p->reset_gpio || !es9218p->hph_sw_gpio)
 		return -ENODEV;
 
-	if (mode == es9218p->mode)
+	mutex_lock(&es9218p->lock);
+	if (mode == es9218p->mode) {
+		mutex_unlock(&es9218p->lock);
 		return 0;
+	}
 
 	es9218p->mode = mode;
 
@@ -285,9 +313,8 @@ static int es9218p_mode_put(struct snd_kcontrol *kcontrol,
 	 * stay in Low Power Bypass so MBHC keeps seeing the jack, and
 	 * es9218p_dac_event() moves them when a stream opens.
 	 */
-	target = mode;
-	if (mode == ES9218P_MODE_HIFI && !es9218p->dac_on)
-		target = ES9218P_MODE_LPB;
+	target = (mode == ES9218P_MODE_HIFI && !es9218p->dac_on) ?
+		 ES9218P_MODE_LPB : mode;
 
 	rst = gpiod_get_value_cansleep(es9218p->reset_gpio);
 	sw  = gpiod_get_value_cansleep(es9218p->hph_sw_gpio);
@@ -296,58 +323,34 @@ static int es9218p_mode_put(struct snd_kcontrol *kcontrol,
 	    es9218p_mode_pins[target][1] == sw)
 		goto route;
 
-	/*
-	 * Leaving an amplifier mode has to hand amp-mode control back to the
-	 * mode pin before RESET_N drops, or the part does not reach bypass.
-	 * Downstream's es9218p_sabre_hifione2lpb() writes AMP_CONFIG = 0 --
-	 * "amp mode core on, amp mode gpio set to trigger Core On", which it
-	 * notes leaves the part in LowFi under GPIO2 control -- waits, and only
-	 * then pulls RESETb low. The 100 ms settle is what LG compiles in for
-	 * this board specifically (CONFIG_MACH_MSM8998_JOAN); the generic path
-	 * has no delay there.
-	 */
 	if (es9218p_mode_pins[target][0] == 1 && rst == 0) {
-		regmap_write(es9218p->regmap, ES9218P_AMP_CONFIG, 0);
-		gpiod_set_value_cansleep(es9218p->hph_sw_gpio,
-					 es9218p_mode_pins[target][1]);
-		msleep(100);
-		gpiod_set_value_cansleep(es9218p->reset_gpio,
-					 es9218p_mode_pins[target][0]);
-		/*
-		 * RESET_N is asserted again from here, so the register
-		 * interface is gone until the part is woken the next time.
-		 */
-		regcache_cache_only(es9218p->regmap, true);
-		es9218p->amp_on = false;
-	} else if (es9218p_mode_pins[target][0] == 0) {
-		/* Powering the part back up: MODE2 first, then release RESET_N. */
-		gpiod_set_value_cansleep(es9218p->hph_sw_gpio,
-					 es9218p_mode_pins[target][1]);
-		gpiod_set_value_cansleep(es9218p->reset_gpio,
-					 es9218p_mode_pins[target][0]);
-		usleep_range(1000, 2000);
-		/* Out of reset again: the init replay below, and the
-		 * power-up sequence in es9218p_amp_power_up(), must reach
-		 * hardware. */
-		regcache_cache_only(es9218p->regmap, false);
+		es9218p_amp_power_down(es9218p);
+		if (es9218p_mode_pins[target][1] == 0)
+			gpiod_set_value_cansleep(es9218p->hph_sw_gpio, 0);
+	} else if (es9218p_mode_pins[target][0] == 0 && rst == 1) {
+		es9218p_wake_from_reset(es9218p, es9218p_mode_pins[target][1]);
+		if (target == ES9218P_MODE_HIFI) {
+			es9218p_restore_after_reset(es9218p);
+		} else {
+			es9218p_restore_regs(es9218p);
+			regmap_write(es9218p->regmap, ES9218P_AMP_CONFIG, 0);
+		}
 	} else {
+		if (es9218p->amp_on && target != ES9218P_MODE_HIFI)
+			es9218p_amp_power_down(es9218p);
 		gpiod_set_value_cansleep(es9218p->reset_gpio,
 					 es9218p_mode_pins[target][0]);
 		gpiod_set_value_cansleep(es9218p->hph_sw_gpio,
 					 es9218p_mode_pins[target][1]);
 		usleep_range(1000, 2000);
+		if (target == ES9218P_MODE_HIFI && !es9218p->amp_on) {
+			es9218p_wake_from_reset(es9218p, 0);
+			es9218p_restore_after_reset(es9218p);
+		}
 	}
 
-	/*
-	 * RESET_N low clears the register map, so returning to an amplifier
-	 * mode has to replay the init sequence and bring the output stage back
-	 * up.  Without this the part reports the right mode and the card shows
-	 * a live route and a RUNNING PCM while the jack stays silent.
-	 */
-	if (es9218p_mode_pins[target][0] == 0 && rst == 1)
-		es9218p_restore_after_reset(es9218p);
-
 route:
+	mutex_unlock(&es9218p->lock);
 	/*
 	 * Only HiFi drives the jack from this part.  Park the output pins in
 	 * every other mode so the DAPM path goes away and the DPCM backend
@@ -422,18 +425,33 @@ static int es9218p_hp_type_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(component);
 	unsigned int type = ucontrol->value.enumerated.item[0];
+	unsigned int prev_amp_mode;
 	int ret;
 
 	if (type >= ARRAY_SIZE(es9218p_hp_type_text))
 		return -EINVAL;
-	if (type == es9218p->hp_type)
-		return 0;
 
+	mutex_lock(&es9218p->lock);
+	if (type == es9218p->hp_type) {
+		mutex_unlock(&es9218p->lock);
+		return 0;
+	}
+
+	prev_amp_mode = es9218p_amp_mode(es9218p);
 	es9218p->hp_type = type;
 	ret = es9218p_apply_hp_type(es9218p);
-	if (!ret && es9218p->amp_on)
-		ret = regmap_write(es9218p->regmap, ES9218P_AMP_CONFIG,
-				   es9218p_amp_mode(es9218p));
+	if (!ret && es9218p->dac_on && es9218p->mode == ES9218P_MODE_HIFI &&
+	    es9218p->amp_on && prev_amp_mode != es9218p_amp_mode(es9218p)) {
+		/*
+		 * Switching between HiFi1 (1 Vrms) and HiFi2 (2 Vrms) changes
+		 * the charge-pump power switch (CP_OVERRIDE SEL3V3/ENSM_PS), so
+		 * cleanly cycle the amp stage rather than only poking AMP_CONFIG.
+		 */
+		es9218p_amp_power_down(es9218p);
+		es9218p_wake_from_reset(es9218p, 0);
+		ret = es9218p_restore_after_reset(es9218p);
+	}
+	mutex_unlock(&es9218p->lock);
 
 	return ret ? ret : 1;
 }
@@ -463,15 +481,51 @@ static int es9218p_avc_put(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 
 	atten = ES9218P_AVC_MAX_ATTEN - val;
-	if (atten == es9218p->avc_atten)
+	mutex_lock(&es9218p->lock);
+	if (atten == es9218p->avc_atten) {
+		mutex_unlock(&es9218p->lock);
 		return 0;
+	}
 
 	es9218p->avc_atten = atten;
 	/* The power-up sequence owns the register while the amp is off. */
 	if (es9218p->amp_on)
 		regmap_write(es9218p->regmap, ES9218P_ANALOG_VOL_CTRL,
 			     ES9218P_AVC_BASE | atten);
+	mutex_unlock(&es9218p->lock);
 
+	return 1;
+}
+
+static int es9218p_switch_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = es9218p->user_unmuted ? 1 : 0;
+	return 0;
+}
+
+static int es9218p_switch_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(component);
+	bool unmuted = ucontrol->value.integer.value[0] != 0;
+
+	mutex_lock(&es9218p->lock);
+	if (es9218p->user_unmuted == unmuted) {
+		mutex_unlock(&es9218p->lock);
+		return 0;
+	}
+	es9218p->user_unmuted = unmuted;
+	if (es9218p->amp_on)
+		regmap_update_bits(es9218p->regmap,
+				   ES9218P_FILTER_BAND_SYSTEM_MUTE,
+				   ES9218P_SYSTEM_MUTE,
+				   unmuted ? 0 : ES9218P_SYSTEM_MUTE);
+	mutex_unlock(&es9218p->lock);
 	return 1;
 }
 
@@ -485,8 +539,8 @@ static const struct snd_kcontrol_new es9218p_snd_controls[] = {
 	SOC_DOUBLE_R_TLV("Headphone Playback Volume",
 			 ES9218P_VOL1_CTRL, ES9218P_VOL2_CTRL,
 			 0, 0xff, 1, es9218p_vol_tlv),
-	SOC_SINGLE("Headphone Playback Switch",
-		   ES9218P_FILTER_BAND_SYSTEM_MUTE, 0, 1, 1),
+	SOC_SINGLE_BOOL_EXT("Headphone Playback Switch", 0,
+			    es9218p_switch_get, es9218p_switch_put),
 	SOC_ENUM_EXT("Headphone Mode", es9218p_mode_enum,
 		     es9218p_mode_get, es9218p_mode_put),
 };
@@ -514,6 +568,7 @@ static int es9218p_hw_params(struct snd_pcm_substream *substream,
 {
 	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(dai->component);
 	unsigned int len;
+	int ret;
 
 	switch (params_width(params)) {
 	case 16:
@@ -527,17 +582,26 @@ static int es9218p_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	return regmap_write(es9218p->regmap, ES9218P_INPUT_SELECT, len);
+	mutex_lock(&es9218p->lock);
+	ret = regmap_write(es9218p->regmap, ES9218P_INPUT_SELECT, len);
+	mutex_unlock(&es9218p->lock);
+	return ret;
 }
 
 static int es9218p_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
 {
 	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(dai->component);
+	bool hw_mute;
+	int ret;
 
-	return regmap_update_bits(es9218p->regmap,
-				  ES9218P_FILTER_BAND_SYSTEM_MUTE,
-				  ES9218P_SYSTEM_MUTE,
-				  mute ? ES9218P_SYSTEM_MUTE : 0);
+	mutex_lock(&es9218p->lock);
+	hw_mute = mute || !es9218p->user_unmuted;
+	ret = regmap_update_bits(es9218p->regmap,
+				 ES9218P_FILTER_BAND_SYSTEM_MUTE,
+				 ES9218P_SYSTEM_MUTE,
+				 hw_mute ? ES9218P_SYSTEM_MUTE : 0);
+	mutex_unlock(&es9218p->lock);
+	return ret;
 }
 
 static int es9218p_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
@@ -577,7 +641,29 @@ static const struct reg_sequence es9218p_init_seq[] = {
 
 static int es9218p_amp_power_up(struct es9218p_priv *es9218p);
 
-static int es9218p_restore_after_reset(struct es9218p_priv *es9218p)
+static void es9218p_wake_from_reset(struct es9218p_priv *es9218p, int hph_sw)
+{
+	/*
+	 * LG's WORKAROUND_FOR_CORNER_SAMPLES (es9218p.c): pulse RESET_N twice
+	 * and issue a soft reset so corner-silicon parts come out of internal
+	 * power-on cleanly before register writes begin.
+	 */
+	gpiod_set_value_cansleep(es9218p->hph_sw_gpio, hph_sw);
+	gpiod_set_value_cansleep(es9218p->reset_gpio, 0);
+	usleep_range(1000, 1500);
+	gpiod_set_value_cansleep(es9218p->reset_gpio, 1);
+	usleep_range(1000, 1500);
+	gpiod_set_value_cansleep(es9218p->reset_gpio, 0);
+	usleep_range(2000, 2500);
+
+	regcache_cache_only(es9218p->regmap, false);
+
+	/* Self-clearing soft reset (ES9218P_SYSTEM_REG bit 0). */
+	regmap_write(es9218p->regmap, ES9218P_SYSTEM_REG, BIT(0));
+	usleep_range(1000, 1500);
+}
+
+static int es9218p_restore_regs(struct es9218p_priv *es9218p)
 {
 	int ret;
 
@@ -588,19 +674,30 @@ static int es9218p_restore_after_reset(struct es9218p_priv *es9218p)
 	if (ret)
 		return ret;
 
-	ret = regcache_sync(es9218p->regmap);
+	return regcache_sync(es9218p->regmap);
+}
+
+static int es9218p_restore_after_reset(struct es9218p_priv *es9218p)
+{
+	int ret;
+
+	ret = es9218p_restore_regs(es9218p);
 	if (ret)
 		return ret;
+
+	/* Keep DAC digitally muted while charge pumps and shunts sequence up. */
+	regmap_update_bits(es9218p->regmap, ES9218P_FILTER_BAND_SYSTEM_MUTE,
+			   ES9218P_SYSTEM_MUTE, ES9218P_SYSTEM_MUTE);
 
 	return es9218p_amp_power_up(es9218p);
 }
 
 /*
  * Bring the headphone amplifier up.  This is ESS's ordering, transcribed from
- * LG's es9218p_sabre_bypass2hifi(): the charge pumps are staged weak before
- * strong, the amplifier is held shunted until its supplies are alive, and the
- * output stage is enabled last.  Skipping it leaves the part configured and
- * clocked but silent, which is exactly what we measured.
+ * LG's es9218p_sabre_lpb2hifione() / es9218p_sabre_lpb2hifitwo(): the charge
+ * pumps are staged weak before strong, the amplifier is held shunted until its
+ * supplies are alive, HiFi2 switches the 3.3 V charge-pump rail while shunted,
+ * and the output stage is unshunted last.
  *
  * LG steps this with a 500 ms delay per write, but that is its
  * "ESS pop-click debugging step time delay" knob, not a hardware requirement.
@@ -611,22 +708,12 @@ static int es9218p_amp_power_up(struct es9218p_priv *es9218p)
 {
 	struct regmap *rm = es9218p->regmap;
 	unsigned int r46 = ES9218P_OVERRIDE_EN;
+	unsigned int r47;
+	bool hifi2 = es9218p->hp_type == ES9218P_HP_HIGH_IMPEDANCE;
 	int ret;
 
 	if (!es9218p->internal_ldo)
 		r46 |= ES9218P_SEL1V;
-
-	/* Claim the jack: HiFi pins first (MODE2 low, then RESET_N high). */
-	gpiod_set_value_cansleep(es9218p->hph_sw_gpio, 0);
-	gpiod_set_value_cansleep(es9218p->reset_gpio, 0);
-	usleep_range(1000, 2000);
-	/*
-	 * Out of reset: serve the register sequence below from hardware
-	 * again.  The cache stays coherent, so anything userspace wrote
-	 * while the part idled in bypass is still in there and is replayed
-	 * by the regcache_sync() at the end.
-	 */
-	regcache_cache_only(rm, false);
 
 	/* Minimum state-machine delay; HPAHiQ toggled as ESS specifies. */
 	ret = regmap_write(rm, ES9218P_HPA_CTRL,
@@ -657,10 +744,10 @@ static int es9218p_amp_power_up(struct es9218p_priv *es9218p)
 		ret = regmap_write(rm, ES9218P_ANALOG_OVERRIDE,
 				   ES9218P_CPH_WEAK | ES9218P_APDB |
 				   ES9218P_CPH_STRONG);
+	r47 = ES9218P_CPL_WEAK | ES9218P_ENCP_OE |
+	      ES9218P_ENAUX_OE | ES9218P_CPL_STRONG;
 	if (!ret)
-		ret = regmap_write(rm, ES9218P_CP_OVERRIDE,
-				   ES9218P_CPL_WEAK | ES9218P_ENCP_OE |
-				   ES9218P_ENAUX_OE | ES9218P_CPL_STRONG);
+		ret = regmap_write(rm, ES9218P_CP_OVERRIDE, r47);
 	if (ret)
 		return ret;
 
@@ -678,25 +765,40 @@ static int es9218p_amp_power_up(struct es9218p_priv *es9218p)
 		ret = regmap_write(rm, ES9218P_HPA_CTRL,
 				   ES9218P_STATE3_CTRL_SEL |
 				   ES9218P_ENHPA_OUT);
+
+	/*
+	 * HiFi2 (High Impedance, 2 Vrms): engage input shunt, switch the
+	 * amplifier power switch to 3.3 V, release input shunt, then enable
+	 * strong-mode power switch (LG's es9218p_sabre_lpb2hifitwo()).
+	 */
+	if (!ret && hifi2) {
+		ret = regmap_write(rm, ES9218P_DIGITAL_OVERRIDE, r46);
+		r47 |= ES9218P_SEL3V3_CPH | ES9218P_SEL3V3_PS;
+		if (!ret)
+			ret = regmap_write(rm, ES9218P_CP_OVERRIDE, r47);
+		if (!ret)
+			ret = regmap_write(rm, ES9218P_DIGITAL_OVERRIDE,
+					   r46 | ES9218P_SHTINB);
+		r47 |= ES9218P_ENSM_PS;
+		if (!ret)
+			ret = regmap_write(rm, ES9218P_CP_OVERRIDE, r47);
+	}
+
 	/* Restore the analog volume the ATC floor above displaced. */
 	if (!ret)
 		ret = regmap_write(rm, ES9218P_ANALOG_VOL_CTRL,
 				   ES9218P_AVC_BASE | es9218p->avc_atten);
 	/*
 	 * Release the output shunt and hand control back to AMP_CONFIG, which
-	 * holds the part in HiFi1 from here.
+	 * holds the part in HiFi1 or HiFi2 from here.
 	 */
 	if (!ret)
 		ret = regmap_write(rm, ES9218P_DIGITAL_OVERRIDE,
 				   (r46 & ES9218P_SEL1V) | ES9218P_SHTINB |
 				   ES9218P_SHTOUTB);
-	if (!ret)
-		/*
-		 * Replay mixer values that landed in the cache while the
-		 * part was idled in Low Power Bypass (volume, mute, filter,
-		 * harmonic compensation).
-		 */
-		ret = regcache_sync(rm);
+	if (!ret && es9218p->user_unmuted)
+		ret = regmap_update_bits(rm, ES9218P_FILTER_BAND_SYSTEM_MUTE,
+					 ES9218P_SYSTEM_MUTE, 0);
 	if (!ret)
 		es9218p->amp_on = true;
 	return ret;
@@ -707,12 +809,19 @@ static int es9218p_amp_power_down(struct es9218p_priv *es9218p)
 	struct regmap *rm = es9218p->regmap;
 	unsigned int r46 = ES9218P_OVERRIDE_EN;
 
+	/* Idempotent if the part is already held in reset (cache-only). */
+	if (!es9218p->amp_on && gpiod_get_value_cansleep(es9218p->reset_gpio))
+		return 0;
+
 	if (!es9218p->internal_ldo)
 		r46 |= ES9218P_SEL1V;
 
 	es9218p->amp_on = false;
 
-	/* Shunt the output, drop the amp, then the supplies and pumps. */
+	/* Digitally mute and ramp before engaging the output shunt. */
+	regmap_update_bits(rm, ES9218P_FILTER_BAND_SYSTEM_MUTE,
+			   ES9218P_SYSTEM_MUTE, ES9218P_SYSTEM_MUTE);
+	usleep_range(2000, 3000);
 	regmap_write(rm, ES9218P_ANALOG_VOL_CTRL, ES9218P_ATC_MIN);
 	regmap_write(rm, ES9218P_DIGITAL_OVERRIDE, r46);
 	regmap_write(rm, ES9218P_HPA_CTRL, ES9218P_STATE3_CTRL_SEL);
@@ -744,26 +853,25 @@ static int es9218p_dac_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(comp);
+	int ret = 0;
 
+	mutex_lock(&es9218p->lock);
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		es9218p->dac_on = true;
-		/*
-		 * The part has been in reset since the last stream, so its
-		 * register map is gone: take it out of reset, MODE2 first,
-		 * and replay everything.
-		 */
-		gpiod_set_value_cansleep(es9218p->hph_sw_gpio, 0);
-		gpiod_set_value_cansleep(es9218p->reset_gpio, 0);
-		usleep_range(1000, 2000);
-		regcache_cache_only(es9218p->regmap, false);
-		return es9218p_restore_after_reset(es9218p);
+		if (es9218p->mode == ES9218P_MODE_HIFI) {
+			es9218p_wake_from_reset(es9218p, 0);
+			ret = es9218p_restore_after_reset(es9218p);
+		}
+		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		es9218p->dac_on = false;
-		return es9218p_amp_power_down(es9218p);
+		ret = es9218p_amp_power_down(es9218p);
+		break;
 	}
+	mutex_unlock(&es9218p->lock);
 
-	return 0;
+	return ret;
 }
 
 static const struct snd_soc_dai_ops es9218p_dai_ops = {
@@ -789,7 +897,34 @@ static struct snd_soc_dai_driver es9218p_dai = {
 	.ops = &es9218p_dai_ops,
 };
 
+static int es9218p_component_probe(struct snd_soc_component *component)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	struct es9218p_priv *es9218p = snd_soc_component_get_drvdata(component);
+
+	/* Sync software mode back to LPB if the sound card rebound after SSR. */
+	mutex_lock(&es9218p->lock);
+	es9218p->dac_on = false;
+	if (es9218p->reset_gpio && es9218p->hph_sw_gpio &&
+	    es9218p->mode != ES9218P_MODE_LPB) {
+		if (gpiod_get_value_cansleep(es9218p->reset_gpio) == 0)
+			es9218p_amp_power_down(es9218p);
+		gpiod_set_value_cansleep(es9218p->reset_gpio, 1);
+		gpiod_set_value_cansleep(es9218p->hph_sw_gpio, 1);
+		es9218p->mode = ES9218P_MODE_LPB;
+	}
+	mutex_unlock(&es9218p->lock);
+
+	/* Start parked in Low Power Bypass until userspace selects HiFi. */
+	snd_soc_dapm_disable_pin(dapm, "HPOUTL");
+	snd_soc_dapm_disable_pin(dapm, "HPOUTR");
+	snd_soc_dapm_sync(dapm);
+
+	return 0;
+}
+
 static const struct snd_soc_component_driver es9218p_component_driver = {
+	.probe			= es9218p_component_probe,
 	.controls		= es9218p_snd_controls,
 	.num_controls		= ARRAY_SIZE(es9218p_snd_controls),
 	.dapm_widgets		= es9218p_dapm_widgets,
@@ -797,7 +932,6 @@ static const struct snd_soc_component_driver es9218p_component_driver = {
 	.dapm_routes		= es9218p_dapm_routes,
 	.num_dapm_routes	= ARRAY_SIZE(es9218p_dapm_routes),
 	.idle_bias_on		= 1,
-	.use_pmdown_time	= 1,
 	.endianness		= 1,
 };
 
@@ -820,7 +954,13 @@ static int es9218p_i2c_probe(struct i2c_client *i2c)
 	if (!es9218p)
 		return -ENOMEM;
 
+	mutex_init(&es9218p->lock);
+	es9218p->user_unmuted = true;
 	i2c_set_clientdata(i2c, es9218p);
+
+	ret = devm_regulator_get_enable_optional(dev, "vcca");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(dev, ret, "failed to enable vcca supply\n");
 
 	es9218p->power_gpio = devm_gpiod_get_optional(dev, "power",
 						      GPIOD_OUT_LOW);
@@ -894,15 +1034,16 @@ static int es9218p_i2c_probe(struct i2c_client *i2c)
 		return dev_err_probe(dev, ret, "failed to read system mute\n");
 
 	/*
-	 * LG's defaults: the apodizing filter, the normal headphone tables,
-	 * and -14 dB of analog volume for normal headphones (its
-	 * headphones-hifi-dac mixer path); full scale is uncomfortably loud.
+	 * Apodizing filter, normal headphone THD tables, and -6 dB of analog
+	 * attenuation: downstream starts at -14 dB only because LG's 75-step
+	 * Hi-Fi volume bar raises AVC toward 0 dB dynamically, whereas Android
+	 * software volume only attenuates downward from full scale.
 	 */
 	regmap_update_bits(es9218p->regmap, ES9218P_FILTER_BAND_SYSTEM_MUTE,
 			   GENMASK(7, ES9218P_FILTER_SHAPE_SHIFT),
 			   4 << ES9218P_FILTER_SHAPE_SHIFT);
 	es9218p->hp_type = ES9218P_HP_NORMAL;
-	es9218p->avc_atten = 14;
+	es9218p->avc_atten = 6;
 	ret = es9218p_apply_hp_type(es9218p);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to set THD compensation\n");

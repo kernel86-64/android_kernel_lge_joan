@@ -1384,7 +1384,8 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
 	switch (type) {
 	case ATH10K_QMI_EVENT_FW_READY_IND:
 		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) {
-			ath10k_core_start_recovery(ar);
+			if (test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
+				ath10k_core_start_recovery(ar);
 			break;
 		}
 
@@ -1399,8 +1400,12 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
 		set_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags);
 		break;
 	case ATH10K_QMI_EVENT_FW_DOWN_IND:
-		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
-		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+		mutex_lock(&ar->conf_mutex);
+		if (ar->state != ATH10K_STATE_OFF) {
+			set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
+			set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+		}
+		mutex_unlock(&ar->conf_mutex);
 		break;
 	default:
 		ath10k_err(ar, "invalid fw indication: %llx\n", type);

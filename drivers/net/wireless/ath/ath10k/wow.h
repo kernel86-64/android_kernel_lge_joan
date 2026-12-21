@@ -9,6 +9,7 @@ struct ath10k_wow {
 	u32 max_num_patterns;
 	struct completion wakeup_completed;
 	struct wiphy_wowlan_support wowlan_support;
+	bool suspend_nack;
 };
 
 #ifdef CONFIG_PM

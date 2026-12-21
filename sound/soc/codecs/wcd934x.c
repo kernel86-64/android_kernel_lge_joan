@@ -2166,11 +2166,6 @@ static int wcd934x_init_dmic(struct snd_soc_component *comp)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
 	u32 def_dmic_rate, dmic_clk_drv;
-	int ret;
-
-	ret = wcd_dt_parse_micbias_info(&wcd->common);
-	if (ret)
-		return ret;
 
 	snd_soc_component_update_bits(comp, WCD934X_ANA_MICB1,
 				      WCD934X_MICB_VAL_MASK, wcd->common.micb_vout[0]);
@@ -2625,8 +2620,8 @@ ramp_down:
 	i = 0;
 
 	while (x1) {
-		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_1, &val);
-		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_2, &val1);
+		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_2, &val);
+		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_1, &val1);
 		val = val << 0x08;
 		val |= val1;
 		x1 = WCD934X_MBHC_GET_X1(val);
@@ -2827,9 +2822,9 @@ right_ch_impedance:
 	snd_soc_component_write_field(component, WCD934X_HPH_PA_CTL2,
 				      WCD934X_HPHPA_GND_R_MASK, 1);
 	if (*zl < (WCD934X_ZDET_VAL_32/1000))
-		wcd934x_mbhc_zdet_ramp(component, &zdet_param[0], &z1Ls, NULL, d1);
+		wcd934x_mbhc_zdet_ramp(component, &zdet_param[0], &z1Ls, NULL, d1_a[0]);
 	else
-		wcd934x_mbhc_zdet_ramp(component, &zdet_param[1], &z1Ls, NULL, d1);
+		wcd934x_mbhc_zdet_ramp(component, &zdet_param[1], &z1Ls, NULL, d1_a[1]);
 	snd_soc_component_write_field(component, WCD934X_HPH_PA_CTL2,
 				      WCD934X_HPHPA_GND_R_MASK, 0);
 	snd_soc_component_write_field(component, WCD934X_HPH_R_ATEST,
@@ -2988,7 +2983,10 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 	if (!wcd->mbhc)
 		return;
 
+	wcd_mbhc_stop(wcd->mbhc);
+	wcd->mbhc_started = false;
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc = NULL;
 }
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
@@ -4566,7 +4564,7 @@ static int wcd934x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 				WCD934X_CDC_RX_PGA_MUTE_EN_MASK, 0x00);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		wcd_mbhc_event_notify(wcd->mbhc, WCD_EVENT_POST_HPHL_PA_OFF);
+		wcd_mbhc_event_notify(wcd->mbhc, WCD_EVENT_PRE_HPHL_PA_OFF);
 		/* Enable DSD Mute before PA disable */
 		snd_soc_component_update_bits(comp, WCD934X_HPH_L_TEST,
 					      WCD934X_HPH_OCP_DET_MASK,
@@ -5808,6 +5806,7 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	struct device *dev = &wcd->sdev->dev;
 	struct wcd_mbhc_config *cfg = &wcd->mbhc_cfg;
 	struct device_node *ifc_dev_np;
+	int ret;
 
 	ifc_dev_np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
 	if (!ifc_dev_np)
@@ -5829,6 +5828,10 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 
 	of_property_read_u32(dev->parent->of_node, "qcom,dmic-sample-rate",
 			     &wcd->dmic_sample_rate);
+
+	ret = wcd_dt_parse_micbias_info(&wcd->common);
+	if (ret)
+		return ret;
 
 	cfg->mbhc_micbias = MIC_BIAS_2;
 	cfg->anc_micbias = MIC_BIAS_2;

@@ -8,6 +8,7 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/bits.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
@@ -15,7 +16,9 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
@@ -341,8 +344,17 @@
 #define BARK_WDOG_TIMEOUT_MASK				GENMASK(3, 2)
 #define BITE_WDOG_TIMEOUT_MASK				GENMASK(1, 0)
 
+#define AICL_CFG					0x660
+#define TREG_ALLOW_DECREASE_BIT				BIT(1)
+
 #define AICL_RERUN_TIME_CFG				0x661
 #define AICL_RERUN_TIME_MASK				GENMASK(1, 0)
+
+#define THERMREG_SRC_CFG				0x670
+#define SKIN_ADC_CFG_BIT				BIT(3)
+#define THERMREG_SKIN_ADC_SRC_EN_BIT			BIT(2)
+#define THERMREG_DIE_ADC_SRC_EN_BIT			BIT(1)
+#define THERMREG_DIE_CMP_SRC_EN_BIT			BIT(0)
 
 #define STAT_CFG					0x690
 #define STAT_SW_OVERRIDE_VALUE_BIT			BIT(7)
@@ -363,7 +375,29 @@
 #define SMB2_FLOAT_VOLTAGE_MIN_UV			3487500
 #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
 #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
+#define SMB2_JEITA_WARM_FLOAT_UV			4100000
+
+#define CFG_BUCKBOOST_FREQ_SELECT_BUCK			0x6A0
+#define SMB2_BUCK_FREQ_600KHZ				0
+#define SMB2_BUCK_FREQ_800KHZ				1
+#define SMB2_BUCK_FREQ_1000KHZ				2
+
+#define SMB_STEP_CHG_POLL_MS				15000
+#define SMB_STEP_CHG_COOLDOWN_POLL_MS			30000
+#define SMB_STEP_CHG_ALARM_MS				60000
+#define SMB_STEP_CHG_WARM_ALARM_MS			30000
 /* clang-format on */
+
+enum smb_batt_temp_zone {
+	BATT_TEMP_COLD = 0,
+	BATT_TEMP_COOL,
+	BATT_TEMP_NORMAL,
+	BATT_TEMP_WARM_1,
+	BATT_TEMP_WARM_2,
+	BATT_TEMP_WARM_3,
+	BATT_TEMP_WARM_4,
+	BATT_TEMP_HOT,
+};
 
 enum charger_status {
 	TRICKLE_CHARGE = 0,
@@ -403,7 +437,15 @@ struct smb_chip {
 	unsigned int base;
 	struct regmap *regmap;
 	struct power_supply_battery_info *batt_info;
+	struct mutex fcc_lock;
+	bool is_pmi8998;
 	u8 initial_charge_enable;
+	u8 applied_buck_freq;
+	int nominal_float_uv;
+	int applied_float_uv;
+	bool chg_therm_disabled;
+	enum smb_batt_temp_zone batt_temp_zone;
+	int sw_batt_health;
 	u32 usb_icl_ua;
 	u32 fcc_max_ua;
 	u32 applied_fcc_ua;
@@ -413,9 +455,12 @@ struct smb_chip {
 
 	struct delayed_work status_change_work;
 	struct delayed_work step_chg_work;
+	struct alarm step_chg_alarm;
+	bool stopping;
 	int cable_irq;
 	int dc_irq;
 	bool wakeup_enabled;
+	int suspend_usb_online;
 
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
@@ -435,10 +480,34 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 };
 
-static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+static int smb_get_prop_usb_present(struct smb_chip *chip, int *val)
 {
 	unsigned int stat;
 	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read USBIN_RT_STS: %d\n", rc);
+		return rc;
+	}
+
+	*val = !!(stat & USBIN_PLUGIN_RT_STS_BIT);
+	return 0;
+}
+
+static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int present = 0;
+	int rc;
+
+	rc = smb_get_prop_usb_present(chip, &present);
+	if (rc < 0)
+		return rc;
+	if (!present) {
+		*val = 0;
+		return 0;
+	}
 
 	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
 	if (rc < 0) {
@@ -447,6 +516,29 @@ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 	}
 
 	*val = (stat & P_PATH_USE_USBIN_BIT) &&
+	       (stat & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
+	return 0;
+}
+
+static int smb_get_prop_input_online(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int usb_online = 0;
+	int rc;
+
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		return rc;
+	if (usb_online) {
+		*val = 1;
+		return 0;
+	}
+
+	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
+	if (rc < 0)
+		return rc;
+
+	*val = (stat & P_PATH_USE_DCIN_BIT) &&
 	       (stat & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
 	return 0;
 }
@@ -498,58 +590,54 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
 {
-	unsigned char stat[2];
+	unsigned int stat;
 	int input_online = 0;
 	int rc;
 
 	/* The same battery charger accepts the wireless receiver on DCIN. */
-	{
-		unsigned int path;
-
-		rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &path);
-		if (rc)
-			return rc;
-		input_online = (path & (P_PATH_USE_USBIN_BIT | P_PATH_USE_DCIN_BIT)) &&
-			     (path & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
-	}
+	rc = smb_get_prop_input_online(chip, &input_online);
+	if (rc)
+		return rc;
 	if (!input_online) {
 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
 	}
 
-	rc = regmap_bulk_read(chip->regmap,
-			      chip->base + BATTERY_CHARGER_STATUS_1, &stat, 2);
+	/*
+	 * Derive charging status from BATTERY_CHARGER_STATUS_1[2:0] only,
+	 * matching downstream smblib_get_prop_batt_status(). On PMI8998,
+	 * BATTERY_CHARGER_STATUS_2 BAT_OV can assert transiently near Vfloat
+	 * during high-current charging or JEITA warm FV reduction while the
+	 * charger is still actively in FAST_CHARGE/TAPER_CHARGE; if hardware
+	 * actually halts charging on real OV, STATUS_1 transitions to
+	 * DISABLE_CHARGE.
+	 */
+	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1,
+			 &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Failed to read charging status ret=%d\n",
 			rc);
 		return rc;
 	}
 
-	if (stat[1] & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
-		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		return 0;
-	}
-
-	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
-
-	switch (stat[0]) {
+	switch (stat & BATTERY_CHARGER_STATUS_MASK) {
 	case TRICKLE_CHARGE:
 	case PRE_CHARGE:
 	case FAST_CHARGE:
 	case FULLON_CHARGE:
 	case TAPER_CHARGE:
 		*val = POWER_SUPPLY_STATUS_CHARGING;
-		return rc;
+		return 0;
 	case DISABLE_CHARGE:
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		return rc;
+		return 0;
 	case TERMINATE_CHARGE:
 	case INHIBIT_CHARGE:
 		*val = POWER_SUPPLY_STATUS_FULL;
-		return rc;
+		return 0;
 	default:
 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
-		return rc;
+		return 0;
 	}
 }
 
@@ -578,6 +666,9 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+static void smb_update_buck_freq(struct smb_chip *chip);
+static int smb_apply_fcc(struct smb_chip *chip);
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -588,8 +679,27 @@ static void smb_status_change_work(struct work_struct *work)
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 
 	smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
+	if (!usb_online) {
+		int input_online = 0;
+
+		smb_update_buck_freq(chip);
+		if (smb_get_prop_input_online(chip, &input_online) ||
+		    !input_online) {
+			alarm_try_to_cancel(&chip->step_chg_alarm);
+			smb_apply_fcc(chip);
+			if (READ_ONCE(chip->sw_batt_health) !=
+				    POWER_SUPPLY_HEALTH_GOOD ||
+			    READ_ONCE(chip->chg_therm_disabled))
+				mod_delayed_work(
+					system_dfl_wq, &chip->step_chg_work,
+					msecs_to_jiffies(
+						SMB_STEP_CHG_COOLDOWN_POLL_MS));
+			else
+				cancel_delayed_work(&chip->step_chg_work);
+		}
+		power_supply_changed(chip->chg_psy);
 		return;
+	}
 
 	for (count = 0; count < 3; count++) {
 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
@@ -631,7 +741,8 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = chip->usb_icl_ua;
 
 	/* Do not stomp an active USB-PD negotiated ICL override */
-	if (regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &charger_type) ||
+	if (!regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS,
+			 &charger_type) &&
 	    !(charger_type & ICL_OVERRIDE_LATCH_BIT))
 		smb_set_current_limit(chip, current_ua);
 	mod_delayed_work(system_dfl_wq, &chip->step_chg_work, 0);
@@ -671,7 +782,8 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT)
+	if ((stat & CHARGER_ERROR_STATUS_BAT_OV_BIT) &&
+	    READ_ONCE(chip->applied_float_uv) >= chip->nominal_float_uv)
 		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 	else if (stat & BAT_TEMP_STATUS_TOO_COLD_BIT)
 		*val = POWER_SUPPLY_HEALTH_COLD;
@@ -682,7 +794,7 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_LIMIT_BIT)
 		*val = POWER_SUPPLY_HEALTH_WARM;
 	else
-		*val = POWER_SUPPLY_HEALTH_GOOD;
+		*val = READ_ONCE(chip->sw_batt_health);
 
 	return 0;
 }
@@ -765,10 +877,17 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
-		/* The hardware stops charging automatically */
-		dev_err(chip->dev, "battery overvoltage detected\n");
-	}
+	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT)
+		dev_warn_ratelimited(chip->dev, "battery overvoltage detected\n");
+
+	power_supply_changed(chip->chg_psy);
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb_handle_chg_state_change(int irq, void *data)
+{
+	struct smb_chip *chip = data;
 
 	power_supply_changed(chip->chg_psy);
 
@@ -781,6 +900,7 @@ static irqreturn_t smb_handle_dc_plugin(int irq, void *data)
 
 	/* DCIN is also an external power source and must wake a sleeping AP. */
 	pm_wakeup_event(chip->dev, 5000);
+	mod_delayed_work(system_dfl_wq, &chip->step_chg_work, 0);
 	power_supply_changed(chip->chg_psy);
 	return IRQ_HANDLED;
 }
@@ -795,11 +915,20 @@ static void smb_disable_dc_wake(void *data)
 static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
+	int present = 0;
+	unsigned long delay_ms = 1500;
 
+	pm_wakeup_event(chip->dev, 5000);
 	power_supply_changed(chip->chg_psy);
 
-	schedule_delayed_work(&chip->status_change_work,
-			      msecs_to_jiffies(1500));
+	if (!smb_get_prop_usb_present(chip, &present) && !present)
+		delay_ms = 200;
+	else if (READ_ONCE(chip->chg_therm_disabled) ||
+		 READ_ONCE(chip->sw_batt_health) != POWER_SUPPLY_HEALTH_GOOD)
+		mod_delayed_work(system_dfl_wq, &chip->step_chg_work, 0);
+
+	mod_delayed_work(system_dfl_wq, &chip->status_change_work,
+			 msecs_to_jiffies(delay_ms));
 
 	return IRQ_HANDLED;
 }
@@ -844,7 +973,15 @@ static const struct power_supply_desc smb_psy_desc = {
 
 /* Init sequence derived from vendor downstream driver */
 static const struct smb_init_register smb_init_seq[] = {
+	/* Allow hardware die-temperature thermal regulation to step down ICL */
+	{ .addr = AICL_CFG,
+	  .mask = TREG_ALLOW_DECREASE_BIT,
+	  .val = TREG_ALLOW_DECREASE_BIT },
 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
+	/* Enable PMI8998 hardware die-temp ADC and comparator thermal loops */
+	{ .addr = THERMREG_SRC_CFG,
+	  .mask = THERMREG_DIE_ADC_SRC_EN_BIT | THERMREG_DIE_CMP_SRC_EN_BIT,
+	  .val = THERMREG_DIE_ADC_SRC_EN_BIT | THERMREG_DIE_CMP_SRC_EN_BIT },
 	/*
 	 * By default configure us as an upstream facing port
 	 * FIXME: This will be handled by the type-c driver
@@ -915,12 +1052,12 @@ static const struct smb_init_register smb_init_seq[] = {
 	{ .addr = USBIN_ICL_OPTIONS,
 	  .mask = USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
 	  .val = USB51_MODE_BIT },
-	/* Disable watchdog */
+	/* Disable watchdog completely (including any bootloader-armed timer) */
 	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
-	{ .addr = WD_CFG,
-	  .mask = WATCHDOG_TRIGGER_AFP_EN_BIT | WDOG_TIMER_EN_ON_PLUGIN_BIT |
-		  BARK_WDOG_INT_EN_BIT,
-	  .val = 0 },
+	{ .addr = WD_CFG, .mask = 0xff, .val = 0 },
+	{ .addr = BARK_BITE_WDOG_PET,
+	  .mask = BARK_BITE_WDOG_PET_BIT,
+	  .val = BARK_BITE_WDOG_PET_BIT },
 	/* These bits aren't documented anywhere */
 	{ .addr = USBIN_5V_AICL_THRESHOLD_CFG,
 	  .mask = USBIN_5V_AICL_THRESHOLD_CFG_MASK,
@@ -1058,12 +1195,102 @@ static int smb_fcc_cdev_get_cur_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static int smb_apply_fcc(struct smb_chip *chip)
+static int smb_set_float_voltage(struct smb_chip *chip, int float_voltage_uv)
+{
+	unsigned int float_voltage_sel;
+	int rc;
+
+	if (!float_voltage_uv || float_voltage_uv == chip->applied_float_uv)
+		return 0;
+
+	if (float_voltage_uv < SMB2_FLOAT_VOLTAGE_MIN_UV ||
+	    float_voltage_uv > SMB2_FLOAT_VOLTAGE_MAX_UV)
+		return -EINVAL;
+
+	float_voltage_sel =
+		(float_voltage_uv - SMB2_FLOAT_VOLTAGE_MIN_UV) /
+		SMB2_FLOAT_VOLTAGE_STEP_UV;
+	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+				FLOAT_VOLTAGE_SETTING_MASK, float_voltage_sel);
+	if (rc < 0)
+		return rc;
+
+	WRITE_ONCE(chip->applied_float_uv, float_voltage_uv);
+	return 0;
+}
+
+static enum smb_batt_temp_zone
+smb_update_batt_temp_zone(enum smb_batt_temp_zone cur, int temp_dc)
+{
+	/* Hard cutoffs with 3.0 C exit hysteresis */
+	if (temp_dc <= 0 || (cur == BATT_TEMP_COLD && temp_dc < 30))
+		return BATT_TEMP_COLD;
+	if (temp_dc >= 480 || (cur == BATT_TEMP_HOT && temp_dc > 450))
+		return BATT_TEMP_HOT;
+
+	/* Warm tiers with 2.0 C exit hysteresis */
+	if (temp_dc >= 450 || (cur >= BATT_TEMP_WARM_4 && temp_dc > 430))
+		return BATT_TEMP_WARM_4;
+	if (temp_dc >= 430 || (cur >= BATT_TEMP_WARM_3 && temp_dc > 410))
+		return BATT_TEMP_WARM_3;
+	if (temp_dc >= 410 || (cur >= BATT_TEMP_WARM_2 && temp_dc > 390))
+		return BATT_TEMP_WARM_2;
+	if (temp_dc >= 380 || (cur >= BATT_TEMP_WARM_1 && temp_dc > 360))
+		return BATT_TEMP_WARM_1;
+
+	/* Cool tier with 2.0 C exit hysteresis */
+	if (temp_dc < 100 || (cur == BATT_TEMP_COOL && temp_dc < 120))
+		return BATT_TEMP_COOL;
+
+	return BATT_TEMP_NORMAL;
+}
+
+static void smb_update_buck_freq(struct smb_chip *chip)
+{
+	int usb_online = 0;
+	int usbin_uv = 0;
+	u8 freq_sel = SMB2_BUCK_FREQ_600KHZ;
+
+	if (!chip->is_pmi8998)
+		return;
+
+	if (!smb_get_prop_usb_online(chip, &usb_online) && usb_online &&
+	    !IS_ERR(chip->usb_in_v_chan) &&
+	    !iio_read_channel_processed(chip->usb_in_v_chan, &usbin_uv)) {
+		if (usbin_uv >= 8500000)
+			freq_sel = SMB2_BUCK_FREQ_1000KHZ;
+		else if (usbin_uv >= 6000000)
+			freq_sel = SMB2_BUCK_FREQ_800KHZ;
+	}
+
+	unsigned int cur_freq;
+
+	if (!regmap_read(chip->regmap,
+			 chip->base + CFG_BUCKBOOST_FREQ_SELECT_BUCK,
+			 &cur_freq) &&
+	    cur_freq == freq_sel) {
+		chip->applied_buck_freq = freq_sel;
+		return;
+	}
+
+	if (!regmap_write(chip->regmap,
+			  chip->base + CFG_BUCKBOOST_FREQ_SELECT_BUCK,
+			  freq_sel))
+		chip->applied_buck_freq = freq_sel;
+}
+
+static int smb_apply_fcc_locked(struct smb_chip *chip, bool *psy_changed)
 {
 	struct power_supply *batt_psy;
 	union power_supply_propval cap = { .intval = -1 };
+	union power_supply_propval temp;
 	u32 fcc_ua = chip->fcc_max_ua;
+	int target_float_uv = chip->nominal_float_uv;
+	int health = POWER_SUPPLY_HEALTH_GOOD;
+	bool pause_chg;
 	int rc;
+
+	*psy_changed = false;
 
 	if (!fcc_ua)
 		return 0;
@@ -1071,64 +1298,216 @@ static int smb_apply_fcc(struct smb_chip *chip)
 	if (chip->fcc_state && chip->fcc_state <= chip->num_fcc_limits)
 		fcc_ua = min(fcc_ua, chip->fcc_limits_ua[chip->fcc_state - 1]);
 
-	/*
-	 * Step-charging: allow full fcc_max_ua (e.g. 3.3A) only in the
-	 * low-resistance 15..55% SoC window while cool (state 0); outside
-	 * that window, fall back to the first thermal step (stock 2.6A).
-	 */
-	if (!chip->fcc_state && chip->num_fcc_limits > 0) {
-		batt_psy = power_supply_get_by_name("qcom-battery");
-		if (batt_psy) {
-			rc = power_supply_get_property(batt_psy,
-						       POWER_SUPPLY_PROP_CAPACITY,
-						       &cap);
-			power_supply_put(batt_psy);
-			if (rc < 0)
-				cap.intval = -1;
-		}
-		if (cap.intval < 15 || cap.intval > 55)
-			fcc_ua = min(fcc_ua, chip->fcc_limits_ua[0]);
+	batt_psy = power_supply_get_by_name("qcom-battery");
+	if (batt_psy) {
+		if (power_supply_get_property(batt_psy,
+					      POWER_SUPPLY_PROP_CAPACITY,
+					      &cap) < 0)
+			cap.intval = -1;
+
+		if (!power_supply_get_property(batt_psy,
+					       POWER_SUPPLY_PROP_TEMP,
+					       &temp))
+			WRITE_ONCE(chip->batt_temp_zone,
+				   smb_update_batt_temp_zone(
+					   chip->batt_temp_zone, temp.intval));
+		power_supply_put(batt_psy);
 	}
 
-	if (fcc_ua == chip->applied_fcc_ua)
-		return 0;
+	/*
+	 * Battery-temperature JEITA step-down and hard thermal cutoffs:
+	 * protects the cell even when skin-thermal (xo_therm/bd_therm_2)
+	 * reads cooler than the battery during screen-off fast charging.
+	 */
+	switch (chip->batt_temp_zone) {
+	case BATT_TEMP_COLD:
+		fcc_ua = 0;
+		health = POWER_SUPPLY_HEALTH_COLD;
+		break;
+	case BATT_TEMP_COOL:
+		fcc_ua = min(fcc_ua, 1000000U);
+		health = POWER_SUPPLY_HEALTH_COOL;
+		break;
+	case BATT_TEMP_WARM_1:
+		fcc_ua = min(fcc_ua, 1500000U);
+		break;
+	case BATT_TEMP_WARM_2:
+		fcc_ua = min(fcc_ua, 1000000U);
+		break;
+	case BATT_TEMP_WARM_3:
+		fcc_ua = min(fcc_ua, 600000U);
+		health = POWER_SUPPLY_HEALTH_WARM;
+		break;
+	case BATT_TEMP_WARM_4:
+		fcc_ua = min(fcc_ua, 400000U);
+		if (target_float_uv)
+			target_float_uv = min(target_float_uv,
+					      SMB2_JEITA_WARM_FLOAT_UV);
+		health = POWER_SUPPLY_HEALTH_WARM;
+		break;
+	case BATT_TEMP_HOT:
+		fcc_ua = 0;
+		if (target_float_uv)
+			target_float_uv = min(target_float_uv,
+					      SMB2_JEITA_WARM_FLOAT_UV);
+		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+		break;
+	case BATT_TEMP_NORMAL:
+	default:
+		break;
+	}
 
-	rc = regmap_write(chip->regmap, chip->base + CHGR_FCC_CFG,
-			  fcc_ua / CHGR_FCC_STEP_UA);
+	/*
+	 * Step-charging: allow full fcc_max_ua (e.g. 2.6A) only in the
+	 * low-resistance 15..55% SoC window while both skin and battery are
+	 * cool; outside that window, fall back to the first step (2.0A).
+	 */
+	if (!chip->fcc_state && chip->batt_temp_zone == BATT_TEMP_NORMAL &&
+	    chip->num_fcc_limits > 0 && (cap.intval < 15 || cap.intval > 55))
+		fcc_ua = min(fcc_ua, chip->fcc_limits_ua[0]);
+
+	if (READ_ONCE(chip->sw_batt_health) != health) {
+		WRITE_ONCE(chip->sw_batt_health, health);
+		*psy_changed = true;
+	}
+
+	rc = smb_set_float_voltage(chip, target_float_uv);
 	if (rc < 0)
 		return rc;
 
-	chip->applied_fcc_ua = fcc_ua;
+	pause_chg = (fcc_ua == 0);
+	if (pause_chg) {
+		if (!chip->chg_therm_disabled) {
+			rc = regmap_update_bits(chip->regmap,
+						chip->base + CHARGING_ENABLE_CMD,
+						CHARGING_ENABLE_CMD_BIT, 0);
+			if (rc < 0)
+				return rc;
+			WRITE_ONCE(chip->chg_therm_disabled, true);
+			chip->applied_fcc_ua = 0;
+			*psy_changed = true;
+			dev_info(chip->dev,
+				 "Thermal pause: disabling charging (fcc_state=%lu batt_zone=%d)\n",
+				 chip->fcc_state, chip->batt_temp_zone);
+		}
+		return 0;
+	}
+
+	if (fcc_ua != chip->applied_fcc_ua) {
+		rc = regmap_write(chip->regmap, chip->base + CHGR_FCC_CFG,
+				  fcc_ua / CHGR_FCC_STEP_UA);
+		if (rc < 0)
+			return rc;
+		chip->applied_fcc_ua = fcc_ua;
+	}
+
+	if (chip->chg_therm_disabled) {
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + CHARGING_ENABLE_CMD,
+					CHARGING_ENABLE_CMD_BIT,
+					CHARGING_ENABLE_CMD_BIT);
+		if (rc < 0)
+			return rc;
+		WRITE_ONCE(chip->chg_therm_disabled, false);
+		*psy_changed = true;
+		dev_info(chip->dev,
+			 "Thermal resume: charging at %u uA (fcc_state=%lu batt_zone=%d)\n",
+			 fcc_ua, chip->fcc_state, chip->batt_temp_zone);
+	}
+
 	return 0;
+}
+
+static int smb_apply_fcc(struct smb_chip *chip)
+{
+	bool psy_changed = false;
+	int rc;
+
+	mutex_lock(&chip->fcc_lock);
+	rc = smb_apply_fcc_locked(chip, &psy_changed);
+	mutex_unlock(&chip->fcc_lock);
+
+	if (psy_changed && chip->chg_psy)
+		power_supply_changed(chip->chg_psy);
+
+	return rc;
+}
+
+static void smb_step_chg_alarm(struct alarm *alarm, ktime_t now)
+{
+	struct smb_chip *chip =
+		container_of(alarm, struct smb_chip, step_chg_alarm);
+
+	if (READ_ONCE(chip->stopping))
+		return;
+	pm_wakeup_event(chip->dev, 3000);
+	mod_delayed_work(system_dfl_wq, &chip->step_chg_work, 0);
+}
+
+static void smb_cancel_step_alarm(void *data)
+{
+	struct smb_chip *chip = data;
+
+	WRITE_ONCE(chip->stopping, true);
+	alarm_cancel(&chip->step_chg_alarm);
+	cancel_delayed_work_sync(&chip->step_chg_work);
+	alarm_cancel(&chip->step_chg_alarm);
 }
 
 static void smb_step_chg_work(struct work_struct *work)
 {
 	struct smb_chip *chip =
 		container_of(work, struct smb_chip, step_chg_work.work);
-	int usb_online = 0;
+	int input_online = 0;
 
+	if (READ_ONCE(chip->stopping))
+		return;
+
+	smb_update_buck_freq(chip);
 	smb_apply_fcc(chip);
-	if (!smb_get_prop_usb_online(chip, &usb_online) && usb_online)
+	if (READ_ONCE(chip->stopping))
+		return;
+	if (!smb_get_prop_input_online(chip, &input_online) && input_online) {
+		unsigned int alarm_ms =
+			READ_ONCE(chip->batt_temp_zone) >= BATT_TEMP_WARM_2 ?
+				SMB_STEP_CHG_WARM_ALARM_MS :
+				SMB_STEP_CHG_ALARM_MS;
+
+		alarm_start_timer(&chip->step_chg_alarm, ms_to_ktime(alarm_ms),
+				  true);
 		schedule_delayed_work(&chip->step_chg_work,
-				      msecs_to_jiffies(30000));
+				      msecs_to_jiffies(SMB_STEP_CHG_POLL_MS));
+	} else {
+		alarm_try_to_cancel(&chip->step_chg_alarm);
+		if (READ_ONCE(chip->sw_batt_health) !=
+			    POWER_SUPPLY_HEALTH_GOOD ||
+		    READ_ONCE(chip->chg_therm_disabled))
+			schedule_delayed_work(
+				&chip->step_chg_work,
+				msecs_to_jiffies(
+					SMB_STEP_CHG_COOLDOWN_POLL_MS));
+	}
 }
 
 static int smb_fcc_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 				      unsigned long state)
 {
 	struct smb_chip *chip = cdev->devdata;
+	bool psy_changed = false;
 	int rc;
 
 	if (state > chip->num_fcc_limits)
 		return -EINVAL;
 
+	mutex_lock(&chip->fcc_lock);
 	chip->fcc_state = state;
-	rc = smb_apply_fcc(chip);
-	if (rc < 0)
-		return rc;
+	rc = smb_apply_fcc_locked(chip, &psy_changed);
+	mutex_unlock(&chip->fcc_lock);
 
-	return 0;
+	if (psy_changed && chip->chg_psy)
+		power_supply_changed(chip->chg_psy);
+
+	return rc;
 }
 
 static const struct thermal_cooling_device_ops smb_fcc_cdev_ops = {
@@ -1174,9 +1553,9 @@ static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
 	struct power_supply_desc *desc;
+	const char *model;
 	struct smb_chip *chip;
 	unsigned int charge_enable;
-	unsigned int float_voltage_sel;
 	int float_voltage_uv;
 	int rc, irq;
 
@@ -1186,6 +1565,12 @@ static int smb_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
+	mutex_init(&chip->fcc_lock);
+	chip->applied_buck_freq = 0xff;
+	chip->batt_temp_zone = BATT_TEMP_NORMAL;
+	chip->sw_batt_health = POWER_SUPPLY_HEALTH_GOOD;
+	model = device_get_match_data(chip->dev);
+	chip->is_pmi8998 = model && !strcmp(model, "pmi8998");
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
@@ -1260,6 +1645,12 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init step charge work\n");
 
+	alarm_init(&chip->step_chg_alarm, ALARM_BOOTTIME, smb_step_chg_alarm);
+	rc = devm_add_action_or_reset(chip->dev, smb_cancel_step_alarm, chip);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to register step charge alarm cleanup\n");
+
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX)) {
 		float_voltage_uv =
@@ -1280,11 +1671,8 @@ static int smb_probe(struct platform_device *pdev)
 				     SMB2_FLOAT_VOLTAGE_MIN_UV,
 				     SMB2_FLOAT_VOLTAGE_MAX_UV);
 
-	float_voltage_sel =
-		(float_voltage_uv - SMB2_FLOAT_VOLTAGE_MIN_UV) /
-		SMB2_FLOAT_VOLTAGE_STEP_UV;
-	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				FLOAT_VOLTAGE_SETTING_MASK, float_voltage_sel);
+	chip->nominal_float_uv = float_voltage_uv;
+	rc = smb_set_float_voltage(chip, float_voltage_uv);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
 
@@ -1339,6 +1727,18 @@ skip_float_voltage:
 			return rc;
 	}
 
+	irq = platform_get_irq_byname_optional(pdev, "chg-state-change");
+	if (irq == -EPROBE_DEFER)
+		return irq;
+	if (irq > 0) {
+		rc = devm_request_threaded_irq(chip->dev, irq, NULL,
+					       smb_handle_chg_state_change,
+					       IRQF_ONESHOT, "chg-state-change",
+					       chip);
+		if (rc)
+			return rc;
+	}
+
 	devm_device_init_wakeup(chip->dev);
 
 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
@@ -1362,11 +1762,48 @@ static const struct of_device_id smb_match_id_table[] = {
 };
 MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
+static int smb_suspend(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+	int online = 0;
+
+	if (!smb_get_prop_usb_online(chip, &online))
+		chip->suspend_usb_online = online;
+	else
+		chip->suspend_usb_online = -1;
+
+	return 0;
+}
+
+static int smb_resume(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+	int online = 0;
+
+	if (smb_get_prop_usb_online(chip, &online))
+		return 0;
+
+	if (chip->suspend_usb_online != online) {
+		pm_wakeup_event(chip->dev, 5000);
+		power_supply_changed(chip->chg_psy);
+		mod_delayed_work(system_dfl_wq, &chip->status_change_work,
+				 msecs_to_jiffies(online ? 1500 : 200));
+	} else if (READ_ONCE(chip->sw_batt_health) != POWER_SUPPLY_HEALTH_GOOD ||
+		   READ_ONCE(chip->chg_therm_disabled)) {
+		mod_delayed_work(system_dfl_wq, &chip->step_chg_work, 0);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb_pm_ops, smb_suspend, smb_resume);
+
 static struct platform_driver qcom_spmi_smb = {
 	.probe = smb_probe,
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
+		.pm = pm_sleep_ptr(&smb_pm_ops),
 		},
 };
 

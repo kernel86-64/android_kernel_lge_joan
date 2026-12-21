@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* IDTP9223 receiver on LG joan. Register layout follows LG's GPL driver. */
 #include <linux/alarmtimer.h>
+#include <linux/atomic.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
@@ -15,11 +17,13 @@ struct idt_rx {
 	struct i2c_client *client;
 	struct power_supply *battery, *charger, *psy;
 	struct gpio_desc *disable, *interrupt;
+	struct notifier_block nb;
 	struct delayed_work work;
 	struct alarm alarm;
 	struct mutex lock;
 	int irq, health, charge_status;
-	bool online, blocked, stopping;
+	unsigned int probe_polls;
+	bool online, blocked, thermal_paused, pad_irq_seen, stopping;
 };
 /* Can only lower LG's 45 C cutoff; useful for testing without heating a cell. */
 static unsigned int max_temp = 450;
@@ -60,7 +64,7 @@ static void idt_alarm(struct alarm *alarm, ktime_t now)
 	struct idt_rx *rx = container_of(alarm, struct idt_rx, alarm);
 
 	pm_wakeup_event(&rx->client->dev, 3000);
-	mod_delayed_work(system_wq, &rx->work, 0);
+	mod_delayed_work(system_percpu_wq, &rx->work, 0);
 }
 
 static void idt_work(struct work_struct *work)
@@ -68,13 +72,14 @@ static void idt_work(struct work_struct *work)
 	struct idt_rx *rx =
 		container_of(to_delayed_work(work), struct idt_rx, work);
 	union power_supply_propval temp, status;
-	bool online = false, blocked, changed;
+	bool online = false, blocked, thermal_paused, pad_irq, changed;
 	int health, ret;
 	u8 fw, mode;
 
 	mutex_lock(&rx->lock);
 	if (rx->stopping)
 		goto out;
+	pad_irq = xchg(&rx->pad_irq_seen, false);
 	ret = power_supply_get_property(rx->battery, POWER_SUPPLY_PROP_TEMP,
 					&temp);
 	blocked = rx->blocked;
@@ -94,16 +99,22 @@ static void idt_work(struct work_struct *work)
 	} else if (blocked) {
 		health = rx->health;
 	}
+	thermal_paused = blocked && (rx->online || rx->thermal_paused || pad_irq);
 	gpiod_set_value_cansleep(rx->disable, blocked);
 	/* The receiver is intentionally unpowered (NACKs) away from a pad. */
 	if (!blocked && !idt_read(rx, 0x06, &fw) &&
 	    !idt_read(rx, fw >= 0x09 ? 0x4c : 0x4d, &mode))
 		online = !!(mode & (fw >= 0x09 ? (BIT(5) | BIT(6)) :
 						 (BIT(0) | BIT(1))));
-	status.intval = POWER_SUPPLY_STATUS_UNKNOWN;
-	if (power_supply_get_property(rx->charger, POWER_SUPPLY_PROP_STATUS,
-				      &status))
-		status.intval = POWER_SUPPLY_STATUS_UNKNOWN;
+	if (online) {
+		if (power_supply_get_property(rx->charger,
+					      POWER_SUPPLY_PROP_STATUS, &status))
+			status.intval = POWER_SUPPLY_STATUS_UNKNOWN;
+	} else {
+		status.intval = thermal_paused ?
+			POWER_SUPPLY_STATUS_NOT_CHARGING :
+			POWER_SUPPLY_STATUS_DISCHARGING;
+	}
 	changed = online != rx->online || health != rx->health ||
 		  blocked != rx->blocked || status.intval != rx->charge_status;
 	rx->charge_status = status.intval;
@@ -113,13 +124,20 @@ static void idt_work(struct work_struct *work)
 			 blocked, ret ? -999 : temp.intval, health);
 	rx->online = online;
 	rx->blocked = blocked;
+	rx->thermal_paused = thermal_paused;
 	rx->health = health;
-	/* Wake periodically during charging, even if Android enters suspend. */
-	if (online || blocked)
-		alarm_start_timer(&rx->alarm, ms_to_ktime(5000), true);
-	else
+	/* Poll and wake ONLY while actively wireless-charging or recovering from a pad thermal pause. */
+	if (online || thermal_paused) {
+		alarm_start_timer(&rx->alarm,
+				  ms_to_ktime(online ? 5000 : 30000), true);
+		schedule_delayed_work(&rx->work, msecs_to_jiffies(2000));
+	} else {
 		alarm_try_to_cancel(&rx->alarm);
-	schedule_delayed_work(&rx->work, msecs_to_jiffies(2000));
+		if (rx->probe_polls > 0) {
+			rx->probe_polls--;
+			schedule_delayed_work(&rx->work, msecs_to_jiffies(1000));
+		}
+	}
 	mutex_unlock(&rx->lock);
 	if (changed)
 		power_supply_changed(rx->psy);
@@ -133,8 +151,24 @@ static irqreturn_t idt_irq(int irq, void *data)
 	struct idt_rx *rx = data;
 
 	pm_wakeup_event(&rx->client->dev, 3000);
-	mod_delayed_work(system_wq, &rx->work, 0);
+	WRITE_ONCE(rx->pad_irq_seen, true);
+	WRITE_ONCE(rx->probe_polls, 3);
+	mod_delayed_work(system_percpu_wq, &rx->work, 0);
 	return IRQ_HANDLED;
+}
+
+static int idt_psy_notifier(struct notifier_block *nb, unsigned long event,
+			    void *data)
+{
+	struct idt_rx *rx = container_of(nb, struct idt_rx, nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED &&
+	    (psy == rx->charger || psy == rx->battery)) {
+		WRITE_ONCE(rx->probe_polls, 3);
+		mod_delayed_work(system_percpu_wq, &rx->work, 0);
+	}
+	return NOTIFY_OK;
 }
 
 static enum power_supply_property idt_properties[] = {
@@ -178,6 +212,7 @@ static void idt_stop(void *data)
 {
 	struct idt_rx *rx = data;
 
+	power_supply_unreg_notifier(&rx->nb);
 	mutex_lock(&rx->lock);
 	rx->stopping = true;
 	mutex_unlock(&rx->lock);
@@ -202,8 +237,10 @@ static int idt_probe(struct i2c_client *client)
 		return -ENOMEM;
 	rx->client = client;
 	mutex_init(&rx->lock);
-	rx->blocked = true;
-	rx->health = POWER_SUPPLY_HEALTH_UNKNOWN;
+	rx->blocked = false;
+	rx->health = POWER_SUPPLY_HEALTH_GOOD;
+	rx->charge_status = POWER_SUPPLY_STATUS_DISCHARGING;
+	rx->probe_polls = 2;
 	rx->disable = devm_gpiod_get(&client->dev, "disable", GPIOD_OUT_HIGH);
 	if (IS_ERR(rx->disable))
 		return dev_err_probe(&client->dev, PTR_ERR(rx->disable),
@@ -230,7 +267,9 @@ static int idt_probe(struct i2c_client *client)
 
 	INIT_DELAYED_WORK(&rx->work, idt_work);
 	alarm_init(&rx->alarm, ALARM_BOOTTIME, idt_alarm);
-	device_init_wakeup(&client->dev, true);
+	ret = devm_device_init_wakeup(&client->dev);
+	if (ret)
+		return ret;
 	cfg.drv_data = rx;
 	cfg.fwnode = dev_fwnode(&client->dev);
 	rx->psy = devm_power_supply_register(&client->dev, &idt_desc, &cfg);
@@ -248,6 +287,12 @@ static int idt_probe(struct i2c_client *client)
 	ret = enable_irq_wake(rx->irq);
 	if (ret)
 		return ret;
+	rx->nb.notifier_call = idt_psy_notifier;
+	ret = power_supply_reg_notifier(&rx->nb);
+	if (ret) {
+		disable_irq_wake(rx->irq);
+		return ret;
+	}
 	ret = devm_add_action_or_reset(&client->dev, idt_stop, rx);
 	if (ret)
 		return ret;

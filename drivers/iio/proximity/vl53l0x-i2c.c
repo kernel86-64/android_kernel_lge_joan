@@ -21,6 +21,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
 #include <linux/iio/iio.h>
@@ -58,6 +59,7 @@ struct vl53l0x_data {
 	struct i2c_client *client;
 	struct completion completion;
 	struct regulator *vdd_supply;
+	struct regulator *vio_supply;
 	struct gpio_desc *reset_gpio;
 	struct iio_trigger *trig;
 };
@@ -155,7 +157,7 @@ static int vl53l0x_read_proximity(struct vl53l0x_data *data,
 				  int *val)
 {
 	struct i2c_client *client = data->client;
-	u16 tries = 20;
+	u16 tries = 25;
 	u8 buffer[12];
 	int ret;
 	unsigned long time_left;
@@ -184,7 +186,7 @@ static int vl53l0x_read_proximity(struct vl53l0x_data *data,
 			if (ret & VL_REG_RESULT_RANGE_STATUS_COMPLETE)
 				break;
 
-			usleep_range(1000, 5000);
+			usleep_range(3000, 5000);
 		} while (--tries);
 		if (!tries)
 			return -ETIMEDOUT;
@@ -273,6 +275,7 @@ static void vl53l0x_power_off(struct vl53l0x_data *data)
 	gpiod_set_value_cansleep(data->reset_gpio, 1);
 
 	regulator_disable(data->vdd_supply);
+	regulator_disable(data->vio_supply);
 }
 
 static void vl53l0x_disable(void *_data)
@@ -288,9 +291,15 @@ static int vl53l0x_power_on(struct vl53l0x_data *data)
 {
 	int ret;
 
-	ret = regulator_enable(data->vdd_supply);
+	ret = regulator_enable(data->vio_supply);
 	if (ret)
 		return ret;
+
+	ret = regulator_enable(data->vdd_supply);
+	if (ret) {
+		regulator_disable(data->vio_supply);
+		return ret;
+	}
 
 	gpiod_set_value_cansleep(data->reset_gpio, 0);
 
@@ -368,6 +377,11 @@ static int vl53l0x_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(data->vdd_supply),
 				     "Unable to get VDD regulator\n");
 
+	data->vio_supply = devm_regulator_get(&client->dev, "vio");
+	if (IS_ERR(data->vio_supply))
+		return dev_err_probe(&client->dev, PTR_ERR(data->vio_supply),
+				     "Unable to get VIO regulator\n");
+
 	data->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(data->reset_gpio))
 		return dev_err_probe(&client->dev, PTR_ERR(data->reset_gpio),
@@ -444,6 +458,7 @@ static int vl53l0x_probe(struct i2c_client *client)
 	pm_runtime_set_autosuspend_delay(&client->dev,
 					 VL53L0X_AUTOSUSPEND_DELAY_MS);
 	pm_runtime_use_autosuspend(&client->dev);
+	pm_runtime_mark_last_busy(&client->dev);
 	ret = devm_pm_runtime_enable(&client->dev);
 	if (ret)
 		return ret;

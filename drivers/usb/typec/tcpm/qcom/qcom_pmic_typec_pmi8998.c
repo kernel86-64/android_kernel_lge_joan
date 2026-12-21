@@ -55,6 +55,8 @@
 #define TYPEC_VCONN_OVERCURR_STATUS		BIT(2)
 #define CC_ORIENTATION				BIT(1)
 #define CC_ATTACHED				BIT(0)
+#define TYPE_C_STATUS_4_RESUME_MASK \
+	(UFP_DFP_MODE_STATUS | TYPEC_VBUS_STATUS | CC_ORIENTATION | CC_ATTACHED)
 
 #define TYPE_C_CFG_REG				0x58
 #define FACTORY_MODE_DETECTION_EN		BIT(5)
@@ -100,10 +102,16 @@
 #define USBIN_CURRENT_LIMIT_CFG_REG		0x70
 #define USBIN_ICL_STEP_MA			25
 #define USBIN_PD_MAX_MA				3000
-#define USBIN_PD_MAX_MW				18000
+#define USBIN_PD_MAX_MW				15000
+
+/* MISC_BASE (0x1600) is 0x300 above USBIN_BASE (0x1300) */
+#define MISC_CFG_BUCKBOOST_FREQ_SELECT_BUCK_REG	0x3a0
+#define BUCK_FREQ_600KHZ			0
+#define BUCK_FREQ_800KHZ			1
+#define BUCK_FREQ_1000KHZ			2
 
 /* Time for the TCPM to act on a plug event that woke the system */
-#define PMI8998_WAKEUP_MS			2000
+#define PMI8998_WAKEUP_MS			3000
 
 struct pmic_typec_pmi8998 {
 	struct device			*dev;
@@ -114,6 +122,7 @@ struct pmic_typec_pmi8998 {
 
 	struct regulator		*vdd_vbus;
 	bool				vbus_enabled;
+	bool				pd_hv_buck_freq;
 	struct mutex			vbus_lock;	/* VBUS state serialization */
 
 	bool				debouncing_cc;
@@ -124,6 +133,8 @@ struct pmic_typec_pmi8998 {
 	bool				irq_while_suspended;
 	bool				detached_while_suspended;
 	bool				report_detach;
+	unsigned int			suspend_status4;
+	bool				suspend_status_valid;
 	struct work_struct		resume_work;
 
 	spinlock_t			lock;		/* Register atomicity */
@@ -178,9 +189,13 @@ static void pmi8998_set_cc_debounce(struct pmic_typec_pmi8998 *port)
 static irqreturn_t pmi8998_typec_isr(int irq, void *dev_id)
 {
 	struct pmic_typec_pmi8998 *port = dev_id;
-	unsigned int stat;
+	unsigned int stat = 0;
+	bool have_stat;
 	bool cc_change;
 	unsigned long flags;
+
+	pm_wakeup_event(port->dev, PMI8998_WAKEUP_MS);
+	have_stat = !pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
 
 	spin_lock_irqsave(&port->lock, flags);
 
@@ -191,11 +206,9 @@ static irqreturn_t pmi8998_typec_isr(int irq, void *dev_id)
 	 */
 	if (port->suspended) {
 		port->irq_while_suspended = true;
-		if (!pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat) &&
-		    !(stat & CC_ATTACHED))
+		if (have_stat && !(stat & CC_ATTACHED))
 			port->detached_while_suspended = true;
 		spin_unlock_irqrestore(&port->lock, flags);
-		pm_wakeup_event(port->dev, PMI8998_WAKEUP_MS);
 		return IRQ_HANDLED;
 	}
 
@@ -220,13 +233,26 @@ static void pmi8998_resume_work(struct work_struct *work)
 {
 	struct pmic_typec_pmi8998 *port =
 		container_of(work, struct pmic_typec_pmi8998, resume_work);
+	unsigned int stat = 0, prev_stat = 0;
+	bool have_stat, prev_valid;
 	unsigned long flags;
 	bool changed;
+
+	have_stat = !pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
 
 	spin_lock_irqsave(&port->lock, flags);
 	port->suspended = false;
 	changed = port->irq_while_suspended;
 	port->irq_while_suspended = false;
+	prev_valid = port->suspend_status_valid;
+	prev_stat = port->suspend_status4;
+	port->suspend_status_valid = false;
+	if (have_stat && prev_valid &&
+	    ((stat ^ prev_stat) & TYPE_C_STATUS_4_RESUME_MASK)) {
+		changed = true;
+		if ((prev_stat & CC_ATTACHED) && !(stat & CC_ATTACHED))
+			port->detached_while_suspended = true;
+	}
 	port->report_detach = port->detached_while_suspended;
 	port->detached_while_suspended = false;
 	spin_unlock_irqrestore(&port->lock, flags);
@@ -235,6 +261,7 @@ static void pmi8998_resume_work(struct work_struct *work)
 	if (!changed && device_may_wakeup(port->dev))
 		return;
 
+	pm_wakeup_event(port->dev, PMI8998_WAKEUP_MS);
 	tcpm_vbus_change(port->tcpm_port);
 	tcpm_cc_change(port->tcpm_port);
 }
@@ -242,9 +269,15 @@ static void pmi8998_resume_work(struct work_struct *work)
 static void pmi8998_port_suspend(struct pmic_typec *tcpm)
 {
 	struct pmic_typec_pmi8998 *port = tcpm->pmic_typec_pmi8998;
+	unsigned int stat = 0;
+	bool valid;
 	unsigned long flags;
 
+	valid = !pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
+
 	spin_lock_irqsave(&port->lock, flags);
+	port->suspend_status4 = stat;
+	port->suspend_status_valid = valid;
 	port->suspended = true;
 	spin_unlock_irqrestore(&port->lock, flags);
 }
@@ -578,19 +611,38 @@ static int pmi8998_set_current_limit(struct tcpc_dev *tcpc, u32 max_ma, u32 mv)
 {
 	struct pmic_typec_pmi8998 *port = tcpc_to_pmi8998(tcpc);
 	u32 capped_ma = min(max_ma, (u32)USBIN_PD_MAX_MA);
+	u8 freq_sel;
 	int ret;
 
 	/*
 	 * max_ma == 0 means no active PD contract (detach or legacy BC1.2/QC
-	 * source): release ICL override so PMI8998 APSD / qcom_smbx governs
-	 * the input current limit normally.
+	 * source): restore default 5V buck frequency only if we previously
+	 * raised it for a >5V PD contract (avoid clobbering 9V QC 2.0/3.0
+	 * HVDCP buck frequency), and release ICL override so PMI8998 APSD /
+	 * qcom_smbx governs the input current limit normally.
 	 */
-	if (max_ma == 0)
+	if (max_ma == 0) {
+		if (port->pd_hv_buck_freq) {
+			regmap_write(port->regmap,
+				     port->base + MISC_CFG_BUCKBOOST_FREQ_SELECT_BUCK_REG,
+				     BUCK_FREQ_600KHZ);
+			port->pd_hv_buck_freq = false;
+		}
 		return pmi8998_update(port, USBIN_CMD_APSD_REG,
 				      USBIN_ICL_OVERRIDE_BIT, 0);
+	}
 
 	if (mv > 0 && capped_ma * mv > USBIN_PD_MAX_MW * 1000U)
 		capped_ma = (USBIN_PD_MAX_MW * 1000U) / mv;
+
+	freq_sel = mv >= 8500 ? BUCK_FREQ_1000KHZ :
+		   mv >= 6000 ? BUCK_FREQ_800KHZ : BUCK_FREQ_600KHZ;
+	ret = regmap_write(port->regmap,
+			   port->base + MISC_CFG_BUCKBOOST_FREQ_SELECT_BUCK_REG,
+			   freq_sel);
+	if (ret)
+		return ret;
+	port->pd_hv_buck_freq = (freq_sel != BUCK_FREQ_600KHZ);
 
 	ret = pmi8998_update(port, USBIN_ADAPTER_ALLOW_CFG_REG,
 			     USBIN_ADAPTER_ALLOW_MASK,

@@ -106,10 +106,14 @@ struct bu24235_device {
 	struct v4l2_ctrl_handler ctrls;
 	struct i2c_client *client;
 	struct regulator *vaf;
+	struct regulator *vio;
 	struct gpio_desc *reset_gpio;
 	struct mutex mutex;
+	struct mutex power_lock;
+	int power_count;
 	bool powered;
 	bool init_done;
+	bool unsupported;
 };
 
 static inline struct bu24235_device *sd_to_bu24235(struct v4l2_subdev *sd)
@@ -290,10 +294,15 @@ static int bu24235_download(struct bu24235_device *bu24235,
 	int ret;
 
 	ret = request_firmware(&data1, fw->files[0], &client->dev);
-	if (ret)
+	if (ret) {
+		dev_err(&client->dev, "failed to load firmware %s: %d\n",
+			fw->files[0], ret);
 		return ret;
+	}
 	ret = request_firmware(&data2, fw->files[1], &client->dev);
 	if (ret) {
+		dev_err(&client->dev, "failed to load firmware %s: %d\n",
+			fw->files[1], ret);
 		release_firmware(data1);
 		return ret;
 	}
@@ -391,9 +400,16 @@ static int bu24235_power_on(struct bu24235_device *bu24235)
 	if (bu24235->powered)
 		return 0;
 
+	ret = regulator_enable(bu24235->vio);
+	if (ret) {
+		dev_err(dev, "failed to enable VIO supply: %d\n", ret);
+		return ret;
+	}
+
 	ret = regulator_enable(bu24235->vaf);
 	if (ret) {
 		dev_err(dev, "failed to enable VAF supply: %d\n", ret);
+		regulator_disable(bu24235->vio);
 		return ret;
 	}
 
@@ -408,7 +424,7 @@ static int bu24235_power_on(struct bu24235_device *bu24235)
 
 static int bu24235_power_off(struct bu24235_device *bu24235)
 {
-	int ret;
+	int ret, vio_ret;
 
 	if (!bu24235->powered) {
 		bu24235->init_done = false;
@@ -417,12 +433,12 @@ static int bu24235_power_off(struct bu24235_device *bu24235)
 
 	gpiod_set_value_cansleep(bu24235->reset_gpio, 1);
 	bu24235->init_done = false;
+	bu24235->powered = false;
 
 	ret = regulator_disable(bu24235->vaf);
-	if (!ret)
-		bu24235->powered = false;
+	vio_ret = regulator_disable(bu24235->vio);
 
-	return ret;
+	return ret ? ret : vio_ret;
 }
 
 /*
@@ -450,6 +466,7 @@ static int bu24235_init(struct bu24235_device *bu24235)
 		dev_dbg(&client->dev,
 			"Renesas lens controller fitted, not us (map 0x%02x)\n",
 			map_ver);
+		bu24235->unsupported = true;
 		return -ENODEV;
 	case 0x03:
 		break;
@@ -495,6 +512,9 @@ static int bu24235_set_focus(struct bu24235_device *bu24235, s32 val)
 	s16 dac;
 	int ret;
 
+	if (bu24235->unsupported)
+		return -ENODEV;
+
 	ret = bu24235_power_on(bu24235);
 	if (ret)
 		return ret;
@@ -522,7 +542,7 @@ static int bu24235_s_ctrl(struct v4l2_ctrl *ctrl)
 	int pm_ret = 0;
 	int ret;
 
-	/* Cache controls set while the subdevice is closed and powered off. */
+	/* Cache controls set while the paired image sensor is not streaming. */
 	if (pm_runtime_enabled(dev)) {
 		pm_ret = pm_runtime_get_if_in_use(dev);
 		if (pm_ret <= 0)
@@ -542,24 +562,41 @@ static const struct v4l2_ctrl_ops bu24235_ctrl_ops = {
 	.s_ctrl = bu24235_s_ctrl,
 };
 
-static int bu24235_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+static int bu24235_s_power(struct v4l2_subdev *sd, int on)
 {
-	return pm_runtime_resume_and_get(sd->dev);
+	struct bu24235_device *bu24235 = sd_to_bu24235(sd);
+	struct device *dev = &bu24235->client->dev;
+	int ret = 0;
+
+	mutex_lock(&bu24235->power_lock);
+	if (on) {
+		if (bu24235->power_count == 0) {
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0)
+				goto unlock;
+		}
+		bu24235->power_count++;
+	} else {
+		if (WARN_ON(bu24235->power_count == 0)) {
+			ret = -EINVAL;
+			goto unlock;
+		}
+		if (--bu24235->power_count == 0)
+			pm_runtime_put_sync(dev);
+	}
+unlock:
+	mutex_unlock(&bu24235->power_lock);
+
+	return ret;
 }
 
-static int bu24235_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
-{
-	pm_runtime_put_autosuspend(sd->dev);
-
-	return 0;
-}
-
-static const struct v4l2_subdev_internal_ops bu24235_internal_ops = {
-	.open = bu24235_open,
-	.close = bu24235_close,
+static const struct v4l2_subdev_core_ops bu24235_core_ops = {
+	.s_power = bu24235_s_power,
 };
 
-static const struct v4l2_subdev_ops bu24235_subdev_ops = { };
+static const struct v4l2_subdev_ops bu24235_subdev_ops = {
+	.core = &bu24235_core_ops,
+};
 
 static int bu24235_runtime_suspend(struct device *dev)
 {
@@ -584,6 +621,7 @@ static int bu24235_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct bu24235_device *bu24235;
+	struct v4l2_ctrl *focus_ctrl;
 	int ret;
 
 	bu24235 = devm_kzalloc(dev, sizeof(*bu24235), GFP_KERNEL);
@@ -595,6 +633,11 @@ static int bu24235_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(bu24235->vaf),
 				     "failed to get VAF supply\n");
 
+	bu24235->vio = devm_regulator_get(dev, "vio");
+	if (IS_ERR(bu24235->vio))
+		return dev_err_probe(dev, PTR_ERR(bu24235->vio),
+				     "failed to get VIO supply\n");
+
 	bu24235->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(bu24235->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(bu24235->reset_gpio),
@@ -602,14 +645,17 @@ static int bu24235_probe(struct i2c_client *client)
 
 	v4l2_i2c_subdev_init(&bu24235->sd, client, &bu24235_subdev_ops);
 	bu24235->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	bu24235->sd.internal_ops = &bu24235_internal_ops;
 	bu24235->client = client;
 	mutex_init(&bu24235->mutex);
+	mutex_init(&bu24235->power_lock);
 
 	v4l2_ctrl_handler_init(&bu24235->ctrls, 1);
-	v4l2_ctrl_new_std(&bu24235->ctrls, &bu24235_ctrl_ops,
-			  V4L2_CID_FOCUS_ABSOLUTE, 0, BU24235_MAX_FOCUS_POS,
-			  1, BU24235_MAX_FOCUS_POS / 2);
+	focus_ctrl = v4l2_ctrl_new_std(&bu24235->ctrls, &bu24235_ctrl_ops,
+				       V4L2_CID_FOCUS_ABSOLUTE, 0,
+				       BU24235_MAX_FOCUS_POS, 1,
+				       BU24235_MAX_FOCUS_POS / 2);
+	if (focus_ctrl)
+		focus_ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 	bu24235->sd.ctrl_handler = &bu24235->ctrls;
 	if (bu24235->ctrls.error) {
 		ret = bu24235->ctrls.error;
@@ -627,10 +673,6 @@ static int bu24235_probe(struct i2c_client *client)
 	ret = v4l2_async_register_subdev(&bu24235->sd);
 	if (ret)
 		goto err_pm_runtime;
-
-	pm_runtime_set_autosuspend_delay(dev, 1000);
-	pm_runtime_use_autosuspend(dev);
-	pm_runtime_idle(dev);
 
 	return 0;
 

@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -921,15 +922,14 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 	dsi_write(msm_host, REG_DSI_LANE_SWAP_CTRL,
 		  DSI_LANE_SWAP_CTRL_DLN_SWAP_SEL(msm_host->dlane_swap));
 
-	if (!(flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)) {
-		lane_ctrl = dsi_read(msm_host, REG_DSI_LANE_CTRL);
-
-		if (msm_dsi_phy_set_continuous_clock(phy, true))
-			lane_ctrl &= ~DSI_LANE_CTRL_HS_REQ_SEL_PHY;
-
-		dsi_write(msm_host, REG_DSI_LANE_CTRL,
-			lane_ctrl | DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
-	}
+	/*
+	 * Start with the clock lane in LP-11 stop state during pre_enable so
+	 * panels with prepare_prev_first / lp11_init can power up, pulse reset,
+	 * and transmit LP init commands before atomic_enable forces HS clock.
+	 */
+	lane_ctrl = dsi_read(msm_host, REG_DSI_LANE_CTRL);
+	dsi_write(msm_host, REG_DSI_LANE_CTRL,
+		  lane_ctrl & ~DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
 
 	data |= DSI_CTRL_ENABLE;
 
@@ -1882,6 +1882,7 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
 
 static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
 {
+	bool dsc_scr1;
 	int ret;
 
 	if (dsc->bits_per_pixel & 0xf) {
@@ -1906,6 +1907,10 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 		return -EOPNOTSUPP;
 	}
 
+	dsc_scr1 = dsc->dsc_version_major == 1 &&
+		   dsc->dsc_version_minor == 1 &&
+		   dsc->first_line_bpg_offset == 15;
+
 	dsc->simple_422 = 0;
 	dsc->convert_rgb = 1;
 	dsc->vbr_enable = 0;
@@ -1913,12 +1918,16 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 	drm_dsc_set_const_params(dsc);
 	drm_dsc_set_rc_buf_thresh(dsc);
 
-	/* DPU supports only pre-SCR panels */
-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+	/* Most DPU panels are pre-SCR; allow DSC 1.1 SCR1 panels (15 bpg offset) */
+	ret = drm_dsc_setup_rc_params(dsc,
+				      dsc_scr1 ? DRM_DSC_1_2_444 : DRM_DSC_1_1_PRE_SCR);
 	if (ret) {
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
 		return ret;
 	}
+
+	if (dsc_scr1)
+		dsc->first_line_bpg_offset = 15;
 
 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
 	dsc->line_buf_depth = dsc->bits_per_component + 1;
@@ -2474,6 +2483,62 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	dsi_sw_reset(msm_host);
 
 	return 0;
+}
+
+void msm_dsi_host_set_continuous_clk(struct mipi_dsi_host *host,
+				     struct msm_dsi_phy *phy, bool enable)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 lane_ctrl, status;
+	u32 lane_mask;
+
+	if (msm_host->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+		return;
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->power_on) {
+		mutex_unlock(&msm_host->dev_mutex);
+		return;
+	}
+
+	lane_ctrl = dsi_read(msm_host, REG_DSI_LANE_CTRL);
+	if (enable) {
+		if (msm_dsi_phy_set_continuous_clock(phy, true))
+			lane_ctrl &= ~DSI_LANE_CTRL_HS_REQ_SEL_PHY;
+
+		dsi_write(msm_host, REG_DSI_LANE_CTRL,
+			  lane_ctrl | DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
+		wmb();
+		usleep_range(100, 200);
+	} else {
+		lane_mask = GENMASK(msm_host->lanes - 1, 0);
+		readl_poll_timeout(msm_host->ctrl_base + REG_DSI_LANE_STATUS,
+				   status, (status & lane_mask) == lane_mask,
+				   10, 2000);
+
+		lane_ctrl &= ~DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST;
+		dsi_write(msm_host, REG_DSI_LANE_CTRL, lane_ctrl);
+		msm_dsi_phy_set_continuous_clock(phy, false);
+		wmb();
+
+		if (readl_poll_timeout(msm_host->ctrl_base + REG_DSI_LANE_STATUS,
+				       status,
+				       status & DSI_LANE_STATUS_CLKLN_STOPSTATE,
+				       10, 1000)) {
+			/* Force clock lane TX stop (bit 20) recovery */
+			dsi_write(msm_host, REG_DSI_LANE_CTRL,
+				  lane_ctrl | BIT(20));
+			wmb();
+			readl_poll_timeout(msm_host->ctrl_base + REG_DSI_LANE_STATUS,
+					   status,
+					   status & DSI_LANE_STATUS_CLKLN_STOPSTATE,
+					   10, 1000);
+			dsi_write(msm_host, REG_DSI_LANE_CTRL, lane_ctrl);
+			wmb();
+		}
+	}
+
+	mutex_unlock(&msm_host->dev_mutex);
 }
 
 static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)

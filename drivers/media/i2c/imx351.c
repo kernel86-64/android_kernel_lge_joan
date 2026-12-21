@@ -17,6 +17,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <media/media-device.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -681,6 +682,7 @@ struct imx351 {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx351_supply_names)];
 
+	bool lens_powered;
 	/* Link frequencies both the board and the driver support */
 	unsigned long link_freq_bitmap;
 
@@ -950,6 +952,41 @@ static int imx351_init_controls(struct imx351 *imx351)
 	return 0;
 }
 
+static void imx351_set_lens_power(struct imx351 *imx351, bool on)
+{
+	struct media_device *mdev = imx351->sd.entity.graph_obj.mdev;
+	struct media_link *link;
+	bool failed = false;
+	int ret;
+
+	if (on == imx351->lens_powered || !mdev)
+		return;
+
+	mutex_lock(&mdev->graph_mutex);
+	list_for_each_entry(link, &imx351->sd.entity.links, list) {
+		struct v4l2_subdev *lens_sd;
+
+		if ((link->flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_ANCILLARY_LINK ||
+		    !is_media_entity_v4l2_subdev(link->entity) ||
+		    link->entity->function != MEDIA_ENT_F_LENS)
+			continue;
+
+		lens_sd = media_entity_to_v4l2_subdev(link->entity);
+		ret = v4l2_subdev_call(lens_sd, core, s_power, on ? 1 : 0);
+		if (ret && ret != -ENOIOCTLCMD) {
+			dev_warn(imx351->dev, "failed to set lens power (%d): %d\n",
+				 on, ret);
+			failed = true;
+			if (on)
+				break;
+		}
+	}
+	mutex_unlock(&mdev->graph_mutex);
+
+	if (!on || !failed)
+		imx351->lens_powered = on;
+}
+
 static int imx351_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -987,6 +1024,8 @@ static int imx351_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		goto err_put;
 
+	imx351_set_lens_power(imx351, true);
+
 	/* The Bayer order must not change under a running stream */
 	__v4l2_ctrl_grab(imx351->hflip, true);
 	__v4l2_ctrl_grab(imx351->vflip, true);
@@ -1005,15 +1044,19 @@ static int imx351_disable_streams(struct v4l2_subdev *sd,
 	struct imx351 *imx351 = to_imx351(sd);
 	int ret;
 
+	imx351_set_lens_power(imx351, false);
+
 	ret = cci_write(imx351->regmap, IMX351_REG_MODE_SELECT,
 			IMX351_MODE_STANDBY, NULL);
+	if (ret)
+		dev_err(imx351->dev, "failed to enter standby: %d\n", ret);
 
 	__v4l2_ctrl_grab(imx351->hflip, false);
 	__v4l2_ctrl_grab(imx351->vflip, false);
 
 	pm_runtime_put(imx351->dev);
 
-	return ret;
+	return 0;
 }
 
 static void imx351_fill_format(struct imx351 *imx351,
