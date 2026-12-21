@@ -43,6 +43,14 @@ static int drm_fbdev_client_restore(struct drm_client_dev *client, bool force)
 	struct drm_fb_helper *fb_helper = drm_fb_helper_from_client(client);
 
 	/*
+	 * When framebuffer console is disabled, fbdev is only used to show the
+	 * bootloader splash before userspace starts; do not flash it back on
+	 * screen when the compositor closes DRM during shutdown/reboot.
+	 */
+	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE))
+		return 0;
+
+	/*
 	 * The client is registered before the initial fbdev probe.
 	 * If probing failed, the client remains registered but there
 	 * is no valid fbdev framebuffer to restore.
@@ -82,6 +90,9 @@ static int drm_fbdev_client_hotplug(struct drm_client_dev *client)
 	ret = drm_fb_helper_initial_config(fb_helper);
 	if (ret)
 		goto err_drm_fb_helper_fini;
+
+	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE) && fb_helper->info && fb_helper->fb)
+		drm_fb_helper_restore_fbdev_mode_unlocked(fb_helper, false);
 
 	return 0;
 

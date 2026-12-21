@@ -519,7 +519,7 @@ static int sw43402_backlight_init(struct sw43402_panel *ctx)
 	struct device *dev = &ctx->link->dev;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.brightness = SW43402_DBV_MAX,
+		.brightness = 128,
 		.max_brightness = SW43402_DBV_MAX,
 	};
 

@@ -5,6 +5,9 @@
  */
 
 #include <linux/fb.h>
+#include <linux/io.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 
 #include <drm/clients/drm_fbdev_helper.h>
 #include <drm/drm_drv.h>
@@ -167,6 +170,78 @@ int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 	fbi->screen_size = bo->size;
 	fbi->fix.smem_start = paddr;
 	fbi->fix.smem_len = bo->size;
+
+	/*
+	 * When framebuffer console is disabled, preserve the bootloader's
+	 * continuous-splash image across MDSS reset by copying it from the
+	 * reserved cont_splash_mem region into the initial fbdev scanout buffer.
+	 */
+	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE) &&
+	    fourcc == DRM_FORMAT_XRGB8888) {
+		struct device_node *splash_np;
+		struct resource splash_res;
+
+		splash_np = of_find_node_by_path("/reserved-memory/memory@9d400000");
+		if (splash_np && !of_address_to_resource(splash_np, 0, &splash_res)) {
+			u32 w = sizes->surface_width;
+			u32 h = sizes->surface_height;
+			size_t size24 = (size_t)w * h * 3;
+			size_t size32 = (size_t)w * h * 4;
+			size_t map_sz = min_t(size_t, resource_size(&splash_res), size32);
+			const u8 *src = memremap(splash_res.start, map_sz, MEMREMAP_WC);
+
+			if (src) {
+				bool has_tail = false, has_head = false;
+				size_t off;
+
+				if (map_sz >= size32) {
+					for (off = size24; off < size32; off += 4096) {
+						if (src[off]) {
+							has_tail = true;
+							break;
+						}
+					}
+				}
+				if (!has_tail && map_sz >= size24) {
+					for (off = 0; off < size24; off += 4096) {
+						if (src[off]) {
+							has_head = true;
+							break;
+						}
+					}
+				}
+
+				if (has_tail && map_sz >= size32) {
+					u32 y;
+					for (y = 0; y < h; y++)
+						memcpy((u8 *)fbi->screen_buffer + (size_t)y * pitch,
+						       src + (size_t)y * w * 4, (size_t)w * 4);
+					drm_info(dev, "msm_fbdev: restored bootloader splash (%ux%u, 32bpp)\n",
+						 w, h);
+				} else if (has_head && map_sz >= size24) {
+					u32 y, x;
+					for (y = 0; y < h; y++) {
+						const u8 *s = src + (size_t)y * w * 3;
+						u32 *d = (u32 *)((u8 *)fbi->screen_buffer + (size_t)y * pitch);
+						for (x = 0; x < w; x++) {
+							d[x] = 0xff000000U |
+							       ((u32)s[2] << 16) |
+							       ((u32)s[1] << 8) |
+							       (u32)s[0];
+							s += 3;
+						}
+					}
+					drm_info(dev, "msm_fbdev: restored bootloader splash (%ux%u, 24bpp)\n",
+						 w, h);
+				} else {
+					drm_info(dev, "msm_fbdev: cont_splash_mem empty (%zu bytes)\n",
+						 map_sz);
+				}
+				memunmap((void *)src);
+			}
+		}
+		of_node_put(splash_np);
+	}
 
 	DBG("par=%p, %dx%d", fbi->par, fbi->var.xres, fbi->var.yres);
 	DBG("allocated %dx%d fb", buffer->fb->width, buffer->fb->height);
