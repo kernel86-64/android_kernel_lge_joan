@@ -382,6 +382,42 @@ static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
 		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
 	}
 
+	/* On WCN3990 firmware, WMI event bits alone (WOW_EAPOL_RECVD_EVENT /
+	 * WOW_HTT_EVENT) do not wake the host on incoming unicast data frames
+	 * such as GTK rekey EAPOL-Key packets when wowlan_triggers=any is used
+	 * with no explicit userspace patterns. Install a hardware unicast DA
+	 * pattern matching our STA MAC (802.11 addr1 / 802.3 h_dest) so unicast
+	 * traffic and EAPOL rekeys wake the host while broadcast/multicast
+	 * stays filtered in firmware.
+	 */
+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA &&
+	    arvif->is_up &&
+	    wowlan->any &&
+	    wowlan->n_patterns == 0 &&
+	    ar->wow.max_num_patterns > 0) {
+		static const u8 da_mask[ETH_ALEN] = {
+			0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		};
+		int pkt_offset =
+			ar->wmi.rx_decap_mode == ATH10K_HW_TXRX_NATIVE_WIFI ?
+			offsetof(struct ieee80211_hdr_3addr, addr1) : 0;
+
+		ret = ath10k_wmi_wow_add_pattern(ar, arvif->vdev_id,
+						 pattern_id,
+						 arvif->vif->addr,
+						 da_mask,
+						 ETH_ALEN,
+						 pkt_offset);
+		if (ret) {
+			ath10k_warn(ar, "failed to add unicast wow pattern to vdev %i: %d\n",
+				    arvif->vdev_id, ret);
+			return ret;
+		}
+
+		pattern_id++;
+		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
+	}
+
 	for (i = 0; i < WOW_EVENT_MAX; i++) {
 		if (!test_bit(i, &wow_mask))
 			continue;
